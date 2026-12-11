@@ -31,6 +31,16 @@ def _cached(key: tuple, build):
     return out
 
 
+def forget(symbol: str) -> None:
+    """Drop everything cached for an instrument (a day of it was rebuilt: History of recorded days can grow)."""
+    with _cache_lock:
+        for k in [k for k in _cache if len(k) > 1 and k[1] == symbol]:
+            del _cache[k]
+    with _day_cache_lock:
+        for k in [k for k in _day_cache if k[0] == symbol]:
+            del _day_cache[k]
+
+
 def _days(start: date, end: date) -> list[str]:
     return [d.isoformat() for d in day_range(start, end)]
 

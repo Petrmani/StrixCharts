@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import archive, bars, instruments, live, normalized, paths, store
+from . import archive, bars, compare, instruments, live, normalized, paths, store
 from .config import DATA_DIR, MAX_DAYS, ROOT, TEST_HOOKS, TIMEFRAMES, VERSION, WEB_DIR
 from .guard import Guard
 from .instruments import Instrument
@@ -114,6 +114,29 @@ def prepare(req: PrepareRequest):
         threading.Thread(target=_run_job, args=(job_id, key, missing), daemon=True).start()
         _jobs[job_id]["days"] = len(missing)
     return _jobs[job_id]
+
+
+@app.get("/api/compare/series")
+async def compare_series(symbol: str, tf: str, start_ms: int, end_ms: int):
+    """Compare mode: one side (candles, funding, open interest) from its own exchange (see compare.py)."""
+    inst = _inst(symbol)
+    if tf not in compare.TIMEFRAMES:
+        raise HTTPException(400, f"Timeframe must be one of {', '.join(compare.TIMEFRAMES)}")
+    if end_ms <= start_ms or end_ms - start_ms > compare.max_span(tf):
+        raise HTTPException(400, f"At most {compare.MAX_BARS} candles: choose a shorter range or a longer timeframe")
+    try:
+        return await compare.series(inst, tf, start_ms, end_ms)
+    except Exception as e:
+        raise HTTPException(502, f"{inst.venue} did not answer: {type(e).__name__}: {e}")
+
+
+@app.get("/api/recorded")
+def recorded(symbol: str, start: date, end: date):
+    """For providers without an archive: how much of each day was recorded (live mode or Record)."""
+    key = _inst(symbol).key
+    if (end - start).days + 1 > MAX_DAYS or end < start:
+        raise HTTPException(400, "Choose 1 to 31 days")
+    return archive.recorded_summary(key, [d.isoformat() for d in archive.day_range(start, end)])
 
 
 @app.get("/api/jobs/{job_id}")

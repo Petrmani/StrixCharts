@@ -61,6 +61,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const getMeta = () => request<Meta>("/api/symbols");
+/** For providers without an archive: per day, how much was recorded (ms) and which stretches. */
+export const getRecorded = (symbol: string, start: string, end: string) =>
+  request<Record<string, { recorded_ms: number; runs: [number, number][] }>>(`/api/recorded?${new URLSearchParams({ symbol, start, end })}`);
 export const setRecording = (symbol: string, on: boolean) =>
   request<Record<string, number>>("/api/recording", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbol, on }),

@@ -150,6 +150,8 @@ export function writeUrl(s: ViewState): void {
     p.set("from", String(Math.round(s.from)));
     p.set("to", String(Math.round(s.to)));
   }
+  const cmp = new URLSearchParams(location.search).get("cmp"); // (Compare mode keeps its own state, see compare.ts)
+  if (cmp) p.set("cmp", cmp);
   const url = `${location.pathname}?${p}`;
   if (url !== location.pathname + location.search) history.replaceState(null, "", url);
 }

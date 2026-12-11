@@ -96,6 +96,14 @@ same features switched on.
   the candles. Brighter = more size waiting at that price.
 - **Text size**: Small to Extra large for everything at once.
 - **Saved views**: the address bar always holds what you are looking at; bookmark it to come back to the same view.
+- **Compare** (toolbar): one instrument on two exchanges side by side, for example QQQUSDT (Binance) against xyz:XYZ100
+  (Hyperliquid) or XAUUSDT against xyz:GOLD. Each side comes from its own exchange and is never merged with the other.
+  Below the two charts: performance in % from the first time both have a candle (so different price levels compare),
+  the divergence in percentage points, the price gap when both quote the same thing, CVD, funding per hour and open
+  interest. What an exchange does not give shows n/a with the reason (Hyperliquid has no buy/sell split in its candles
+  and no open interest history; Binance keeps open interest for 30 days). Timeframe, scrolling and the crosshair move
+  all three charts together; 1 minute to 1 day, up to a year (at most 5,000 candles, a longer range picks a longer
+  timeframe). From a BTC chart it picks Hyperliquid's BTC as the other side; otherwise choose it with the second picker.
 
 The [feature guide](#feature-guide) further down explains each one in detail.
 
@@ -106,7 +114,10 @@ The [feature guide](#feature-guide) further down explains each one in detail.
 - **Hyperliquid gives no past trades.** Footprints, big trades, delta and CVD exist only for the time StrixCharts was
   connected; earlier time shows 1-minute candles (striped) with those values marked n/a, never as zero. Press **Record**
   in the live bar to keep a market recording while the app runs, also with its chart closed. If the connection drops,
-  that stretch stays candles only. Hyperliquid's order book has 20 levels a side and is refreshed once a second.
+  that stretch stays candles only, and so does a connection that stays open but stops answering (it is closed
+  and opened again within about 15 s). Its 1-minute candles reach back about 3.5 days. Hyperliquid's order book
+  has 20 levels a side and is refreshed once a second. History of a Hyperliquid market shows the recorded time
+  of finished days; the status line says how many hours that is.
 - **HIP-3 markets are proxies** too (xyz:GOLD, xyz:XYZ100, ...): perpetuals a builder runs on its own price feed.
 - **TradFi perpetuals are proxies.** QQQUSDT and SPYUSDT track ETFs, XAUUSDT, XAGUSDT and CLUSDT track commodities:
   they are Binance's own markets, not CME, Nasdaq or exchange data for the underlying.
@@ -279,6 +290,20 @@ except `data/binance-usdm/drawings`.
 
 Example: http://localhost:8765/?symbol=BTCUSDT&start=2025-10-10&end=2025-10-10&tf=1m
 
+## Settings
+
+Everything you set on the chart (symbol, dates, timeframe, panes, footprint, bubbles, VWAP, profiles, averages, live
+Days back and Fill last) is in the page address, so a bookmark brings it back. A few things are kept by the app itself:
+
+| Setting | Where | Kept in |
+|---|---|---|
+| Text size | the gear at the right of the toolbar | this browser / the desktop window |
+| Drawing styles, recent symbols | used automatically | this browser / the desktop window |
+| Record (Hyperliquid markets) | the live bar | `data/app.sqlite3` |
+| Drawings | the pencil at the top left of the chart | `data/<exchange>/drawings/` |
+
+For a second copy, or tests: `ORDERFLOW_PORT` sets the port (default 8765) and `ORDERFLOW_DATA_DIR` the data folder.
+
 ## Disk space
 
 Each day is downloaded as a zip, converted, checked, and then the zip is deleted. What is kept per day:
@@ -317,6 +342,25 @@ archive while live, a replay of today that catches up and goes live, the request
 "too many requests", failures) and a replay fetch that is cancelled or fails halfway. `node tests/book_check.mjs`
 (app started with `ORDERFLOW_TEST=1`) checks the order book against Binance's own (REST snapshot rolled forward with
 its depth stream), a missed update, a lost change and a symbol switch.
+
+### Adding instruments
+
+Nothing to do: every instrument comes from the exchanges each time the app starts (Binance `exchangeInfo`,
+Hyperliquid `perpDexs` and `metaAndAssetCtxs` for every dex) and is kept in `data/app.sqlite3`, so a new listing shows
+up at the next start and the last known list is used when an exchange does not answer. Instruments are named
+`<provider>:<symbol>` (`binance-usdm:QQQUSDT`, `hyperliquid:xyz:GOLD`); nothing in the code names a symbol.
+
+### Adding a provider
+
+1. Add a module to `server/providers/` and list it in `PROVIDERS` (`server/providers/__init__.py`). It offers `ID`,
+   `VENUE`, `SHORT` (the badge), `LIVE_HOST`, `ARCHIVE_HOST` (or `None`), `async list_instruments()` returning
+   `instruments.Instrument` (set `is_proxy` for anything that tracks another market), and `live_api(symbol)`.
+2. The live client offers what `server/live.py` lists at its top: decimals, the websocket address and subscriptions,
+   `parse()` into trade rows, `candles()` as `normalized.Candle` (leave what the exchange does not give as `None`: it
+   shows as n/a), limits, `make_book()`. Set `backfill` if past trades can be fetched by id (holes are then filled).
+3. History: a free daily trade archive (see `archive.py` for Binance), or none, and history is what was recorded.
+4. Data goes to `data/<ID>/` by itself and is never mixed with another provider's.
+5. Tests: a local stand-in like `tests/hl_standin_test.py`, and a browser check like `tests/hl_live_check.mjs`.
 
 ## Licence
 

@@ -19,9 +19,19 @@
     "appId": "app.strixcharts.desktop",
     "productName": "StrixCharts",
     "artifactName": "StrixCharts-Setup-${version}.${ext}",
-    "files": ["main.js", "package.json"],
-    "extraResources": [{ "from": "../dist/strixcharts-server", "to": "server" }],
-    "directories": { "output": "../dist/desktop" },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/strixcharts-server",
+        "to": "server"
+      }
+    ],
+    "directories": {
+      "output": "../dist/desktop"
+    },
     "electronFuses": {
       "runAsNode": false,
       "enableCookieEncryption": true,
@@ -30,7 +40,10 @@
       "enableEmbeddedAsarIntegrityValidation": true,
       "onlyLoadAppFromAsar": true
     },
-    "win": { "target": "nsis" },
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.png"
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,
@@ -38,6 +51,7 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false
-    }
+    },
+    "icon": "assets/icon.png"
   }
 }

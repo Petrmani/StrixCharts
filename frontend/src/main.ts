@@ -9,11 +9,12 @@ import {
 } from "./api";
 import { CandleView, UNAVAILABLE, VwapView, emptyCandles, type VwapHistory } from "./engine";
 import { SymbolPicker, badgeHtml } from "./picker";
+import { CompareView } from "./compare";
 import type { SymbolInfo } from "./api";
 import { Replay, SPEEDS } from "./replay";
 import { Live } from "./live";
 import { Countdown, IncompleteMarks } from "./marks";
-import { cancelReplayFill, getAfterRange, prepareReplay, resolveSymbol, setLiveFill, setRecording, type LiveStatus, type ReplayPlan } from "./api";
+import { cancelReplayFill, getAfterRange, getRecorded, prepareReplay, resolveSymbol, setLiveFill, setRecording, type LiveStatus, type ReplayPlan } from "./api";
 import { BubbleLayer, fmtSize, type Strength } from "./bubbles";
 import { VwapLayer } from "./vwap";
 import { ProfileLayer, type Period, type ProfileType } from "./profiles";
@@ -647,6 +648,7 @@ async function loadView(view?: { from: number; to: number }) {
     const ms = Math.round(performance.now() - t0);
     if (state.fp) fpCtrl.scheduleFetch(0);
     setStatus(`${symName(symbol)} · ${fmtDay(start)}${end !== start ? " → " + fmtDay(end) : ""} · ${tf} · ${c.t.length.toLocaleString()} candles`);
+    if (!hasArchive(symbol)) recordedNote(symbol, start, end);
     els.status.title = `${els.status.title} (shown in ${ms} ms)`;
     updateLegend(null);
   } catch (e) {
@@ -1714,6 +1716,16 @@ function syncProxyNote() {
   if (s?.is_proxy) els.proxyNote.innerHTML = `<b>Proxy</b> ${proxyNoteText(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!)}`;
 }
 
+/** History of a provider without an archive is what was recorded: say how much of the range that is. */
+async function recordedNote(symbol: string, start: string, end: string) {
+  try {
+    const days = Object.values(await getRecorded(symbol, start, end));
+    const rec = days.reduce((s, d) => s + d.recorded_ms, 0) / 3600000;
+    const note = ` · recorded ${rec.toFixed(1)} h of ${days.length * 24} h: the rest was not recorded (no trades shown there, not zero)`;
+    if (state.symbol === symbol && !replay) setStatus(els.status.textContent + note);
+  } catch { /* the note is a hint only */ }
+}
+
 /** Can this instrument's history be downloaded? (Without an archive, history only exists as recorded live data.) */
 function hasArchive(key: string): boolean {
   const s = meta?.symbols[key];
@@ -1756,6 +1768,21 @@ async function init() {
   $("version").textContent = meta.version;
   fillSymbolList();
   picker = new SymbolPicker(meta, els.symbol, els.symBtn, els.symPop);
+  const cmpBtn = $<HTMLButtonElement>("cmp-toggle");
+  const compare = new CompareView(meta, $("compare"), (t) => fmtStamp(t, false), () => cmpBtn.classList.remove("active"));
+  cmpBtn.onclick = () => {
+    if (compare.isOpen) { compare.close(); return; }
+    cmpBtn.classList.add("active");
+    compare.open(state.symbol);
+  };
+  const cmpUrl = new URLSearchParams(location.search).get("cmp");
+  if (cmpUrl) {
+    const [a, b, tf, days] = cmpUrl.split("|");
+    const ka = resolveSymbol(meta, a), kb = resolveSymbol(meta, b);
+    if (ka) { cmpBtn.classList.add("active"); compare.open(ka, kb, tf, Number(days)); }
+  }
+  (window as unknown as { orderflow: Record<string, unknown> }).orderflow ??= {};
+  (window as unknown as { orderflow: Record<string, unknown> }).orderflow.compare = compare;
   buildTimeframeButtons();
   buildPaneToggles();
 
@@ -1825,8 +1852,8 @@ async function init() {
   // while live, another symbol switches right away (history waits for Load, as the dates may change too)
   els.symbol.onchange = () => { if (isLive(replay)) { state.symbol = els.symbol.value; els.symbol.blur(); startLive(); } };
   els.load.onclick = () => {
-    if (isLive(replay) || state.live || !hasArchive(els.symbol.value)) {
-      // (no archive to download: its history is what live mode recorded, so Load shows it live)
+    if (isLive(replay) || state.live || (!hasArchive(els.symbol.value) && els.end.value >= isoDay(Math.floor(Date.now() / 86400000) * 86400))) {
+      // (no archive: a range reaching today is shown live; finished days come from what was recorded, as history)
       // in live mode Load restarts live with the chosen symbol and days back
       state.symbol = els.symbol.value;
       const today = Math.floor(Date.now() / 86400000) * 86400;
