@@ -7,11 +7,13 @@ import {
 import {
   getBigTrades, getCandles, getJob, getMeta, getVwap, getVwapSeconds, prepare, type Candles, type Meta, type VwapData,
 } from "./api";
-import { CandleView, VwapView, emptyCandles, type VwapHistory } from "./engine";
+import { CandleView, UNAVAILABLE, VwapView, emptyCandles, type VwapHistory } from "./engine";
+import { SymbolPicker, badgeHtml } from "./picker";
+import type { SymbolInfo } from "./api";
 import { Replay, SPEEDS } from "./replay";
 import { Live } from "./live";
 import { Countdown, IncompleteMarks } from "./marks";
-import { cancelReplayFill, getAfterRange, prepareReplay, setLiveFill, type LiveStatus, type ReplayPlan } from "./api";
+import { cancelReplayFill, getAfterRange, prepareReplay, resolveSymbol, setLiveFill, setRecording, type LiveStatus, type ReplayPlan } from "./api";
 import { BubbleLayer, fmtSize, type Strength } from "./bubbles";
 import { VwapLayer } from "./vwap";
 import { ProfileLayer, type Period, type ProfileType } from "./profiles";
@@ -27,6 +29,9 @@ import { Heatmap } from "./heatmap";
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const els = {
   symbol: $<HTMLSelectElement>("symbol"),
+  symBtn: $<HTMLButtonElement>("sym-btn"),
+  symPop: $("sym-pop"),
+  proxyNote: $("proxy-note"),
   start: $<HTMLInputElement>("start"),
   end: $<HTMLInputElement>("end"),
   load: $<HTMLButtonElement>("load"),
@@ -103,6 +108,9 @@ const els = {
   lvFillGroup: $("lv-fill-group"),
   lvComplete: $("lv-complete"),
   lvFillInfo: $("lv-fill-info"),
+  lvRecord: $<HTMLButtonElement>("lv-record"),
+  lvNoFill: $("lv-nofill"),
+  lvNoFillText: $("lv-nofill-text"),
   lvPanel: $("lv-panel"),
   lvPanelGrid: $("lv-panel-grid"),
   overlayCancel: $<HTMLButtonElement>("overlay-cancel"),
@@ -340,6 +348,8 @@ function buildPaneToggles() {
 
 function syncControls() {
   els.symbol.value = state.symbol;
+  picker?.sync();
+  syncProxyNote();
   els.start.value = state.start;
   els.end.value = state.end;
   syncDateButtons();
@@ -636,7 +646,7 @@ async function loadView(view?: { from: number; to: number }) {
     }
     const ms = Math.round(performance.now() - t0);
     if (state.fp) fpCtrl.scheduleFetch(0);
-    setStatus(`${symbol} · ${fmtDay(start)}${end !== start ? " → " + fmtDay(end) : ""} · ${tf} · ${c.t.length.toLocaleString()} candles`);
+    setStatus(`${symName(symbol)} · ${fmtDay(start)}${end !== start ? " → " + fmtDay(end) : ""} · ${tf} · ${c.t.length.toLocaleString()} candles`);
     els.status.title = `${els.status.title} (shown in ${ms} ms)`;
     updateLegend(null);
   } catch (e) {
@@ -688,7 +698,7 @@ async function startLive(view?: { from: number; to: number }) {
   const symbol = state.symbol = els.symbol.value || state.symbol;
   let start = "";
   try {
-    showOverlay("Connecting to Binance...", null);
+    showOverlay(`Connecting to ${venue()}...`, null);
     const r = new Live({
       onAdvance: () => {
         if (replay !== r || (performance.now() - updateEnd < updateCost * 1.5)) return;
@@ -707,6 +717,12 @@ async function startLive(view?: { from: number; to: number }) {
       },
       onError: (msg) => setStatus(msg, true),
       onFailure: (what, err) => { if (replay === r) recoverLive(what, err); },
+      onRestart: (note) => {
+        if (replay !== r) return;
+        recoveryNote = { text: note, until: Date.now() + 60000 };
+        setStatus(`${note} Reloading live data...`);
+        startLive(currentWindow() ?? undefined);
+      },
     });
     r.onTrades((t) => { if (replay === r && !els.domPanel.classList.contains("hidden")) ladder.trades(t); });
     await r.open(symbol, state.ld, (msg, f) => showOverlay(msg, f));
@@ -773,7 +789,7 @@ function showLiveStatus(s: LiveStatus) {
   if (!isLive(r)) return;
   const on = s.connected && !s.error;
   els.lvState.className = `lv-state ${s.error ? "off" : on ? "on" : "wait"}`;
-  els.lvStateText.textContent = s.error ? "Not connected" : on ? `Live · ${state.symbol}` : "Reconnecting";
+  els.lvStateText.textContent = s.error ? "Not connected" : on ? `Live · ${symName(state.symbol)}` : "Reconnecting";
   els.lvDelay.textContent = s.delay !== null && on ? `delay ${fmtMs(Math.max(0, s.delay))}` : "";
   const f = s.fill;
   const done = f.total ? Math.min(1, (f.done ?? f.total - f.left) / f.total) : 1;
@@ -788,11 +804,21 @@ function showLiveStatus(s: LiveStatus) {
   marks.ranges = r.minutesOnly();
   // everything since the newest archive is here: the filling controls make way for a check mark
   const complete = !s.error && f.left === 0 && marks.ranges.length === 0;
-  els.lvFillGroup.classList.toggle("hidden", complete);
+  els.lvFillGroup.classList.toggle("hidden", complete || !s.backfill);
   els.lvComplete.classList.toggle("hidden", !complete);
-  marks.label = "Striped area: only 1-minute candles so far. Footprints, big trades, profiles, VWAP bands and CVD wicks are incomplete here (being filled in)";
+  els.lvRecord.classList.toggle("hidden", s.backfill);
+  els.lvRecord.classList.toggle("active", s.recording);
+  els.lvRecord.textContent = s.recording ? "\u25CF Recording" : "\u25CF Record";
+  els.lvNoFill.classList.toggle("hidden", s.backfill || !marks.ranges.length);
+  els.lvNoFillText.textContent = `${s.provider} gives no past trades: striped time has 1-minute candles only`;
+  if (s.backfill) {
+    marks.label = "Striped area: only 1-minute candles so far. Footprints, big trades, profiles, VWAP bands and CVD wicks are incomplete here (being filled in)";
+    marks.shortLabel = "Striped: 1-minute candles only, still filling";
+  } else {
+    marks.label = `Striped area: 1-minute candles only (${s.provider} gives no past trades). Footprints, big trades, profiles, delta, CVD and VWAP are not available here`;
+    marks.shortLabel = "Striped: candles only, no trades recorded";
+  }
   if (complete) { els.lvPanel.classList.add("hidden"); els.lvFillInfo.classList.remove("pinned"); }
-  marks.shortLabel = "Striped: 1-minute candles only, still filling";
   els.lvStripes.classList.toggle("hidden", !marks.ranges.length);
   marks.redraw();
 }
@@ -815,7 +841,7 @@ function fillDetails(s: LiveStatus) {
   }
   const lh = f.last_hour;
   rows.push(["Last hour's footprints", !lh ? "–" : lh.missing === 0 ? "ready" : lh.eta ? `in about ${fmtSoon(lh.eta)}` : "waiting"]);
-  rows.push(["Requests", `${s.weight.used.toLocaleString()} of ${s.weight.limit.toLocaleString()} this minute (Binance's count, other programs included)${s.weight.paused > 0 ? ` · paused ${Math.ceil(s.weight.paused)} s` : ""}`]);
+  rows.push(["Requests", `${s.weight.used.toLocaleString()} of ${s.weight.limit.toLocaleString()} this minute (${s.backfill ? `${s.provider}'s count, other programs included` : "counted by this app"})${s.weight.paused > 0 ? ` · paused ${Math.ceil(s.weight.paused)} s` : ""}`]);
   if (s.notice) rows.push(["Note", s.notice]);
   els.lvPanelGrid.innerHTML = rows.map(([k, v]) => `<span>${k}</span><b>${v.replace(/</g, "&lt;")}</b>`).join("");
 }
@@ -899,7 +925,7 @@ function syncDom() {
   els.domToggle.classList.toggle("active", state.dom && live);
   els.domToggle.classList.toggle("unavailable", !live);
   els.domToggle.title = live ? "Order book ladder (DOM): resting orders, trades and volume per price"
-    : "Order book ladder (DOM): live mode only. Binance does not provide order book history for free.";
+    : `Order book ladder (DOM): live mode only. ${venue()} does not provide order book history for free.`;
   const on = state.dom && live;
   els.domPanel.classList.toggle("hidden", !on);
   syncHeatmapButton(live);
@@ -912,7 +938,7 @@ function syncDom() {
     return;
   }
   if (!m) return;
-  const g = groupings(state.symbol, m.tick);
+  const g = groupings(m.tick, m.ref_price);
   const book = r.followBook(true)!;
   heatmap.enabled = hmOn;
   heatmap.attach(book, g.def, book.dp); // (the same book: keeps what it has)
@@ -929,7 +955,9 @@ function syncDom() {
   els.domWindow.value = String(state.dw);
   ladder.group = group;
   ladder.window = state.dw;
-  if (ladder.feed?.book !== book) ladder.attach({ book, engine: () => r.engine, tick: m.tick, precision: m.precision });
+  const incompleteNote = r.status?.backfill === false
+    ? "Volume today: only since recording started (the striped part has no trades)" : undefined;
+  if (ladder.feed?.book !== book) ladder.attach({ book, engine: () => r.engine, tick: m.tick, precision: m.precision, incompleteNote });
 }
 
 // ------------------------------------------------------------------ liquidity heatmap (live only)
@@ -943,7 +971,7 @@ function syncHeatmapButton(live: boolean) {
   els.hmToggle.classList.toggle("active", state.hm && live);
   els.hmToggle.classList.toggle("unavailable", !live);
   els.hmToggle.title = live ? "Liquidity heatmap (beta): resting orders over time, since live started"
-    : "Liquidity heatmap (beta): live mode only. Binance does not provide order book history for free.";
+    : `Liquidity heatmap (beta): live mode only. ${venue()} does not provide order book history for free.`;
   heatmap.liquidity = state.hlc;
   heatmap.top = state.htc;
   els.hmLc.value = String(state.hlc); $("hm-lc-v").textContent = String(state.hlc);
@@ -1119,7 +1147,7 @@ const REPLAY_CANCELLED = "Replay cancelled";
 async function prepareRecent(symbol: string, start: string, end: string, token: number): Promise<ReplayPlan | null> {
   const yesterday = isoDay(Math.floor(Date.now() / 86400000) * 86400 - 86400);
   if (end < yesterday) { await ensurePrepared(symbol, start, end); return null; }
-  showOverlay("Connecting to Binance...", null);
+  showOverlay(`Connecting to ${venue()}...`, null);
   let plan = await prepareReplay(symbol, start, end);
   const archived = plan.days.filter((d) => d.kind !== "live");
   if (archived.length) await ensurePrepared(symbol, archived[0].day, archived[archived.length - 1].day);
@@ -1132,7 +1160,7 @@ async function prepareRecent(symbol: string, start: string, end: string, token: 
     }
     if (plan.error) throw new Error(plan.error);
     const left = plan.left / 1000, eta = plan.rate > 0 ? ` · about ${fmtDur(left / plan.rate)}` : "";
-    showOverlay(`Fetching today's missing trades from Binance (${fmtDur(left)} of trading left${eta})${plan.notice ? `. ${plan.notice}` : ""}`,
+    showOverlay(`Fetching today's missing trades from ${venue()} (${fmtDur(left)} of trading left${eta})${plan.notice ? `. ${plan.notice}` : ""}`,
       plan.total ? 1 - plan.left / plan.total : null, () => { cancelled = true; });
     await sleep(1000);
     plan = await prepareReplay(symbol, start, end);
@@ -1209,7 +1237,7 @@ async function loadReplayView(view?: { from: number; to: number }, fresh = false
       chart.timeScale().setVisibleLogicalRange({ from: n - 130, to: n + 20 });
     }
     if (state.fp) fpCtrl.scheduleFetch(0);
-    setStatus(`${isLive(r) ? "Live" : "Replay"} · ${symbol} · ${tf}`);
+    setStatus(`${isLive(r) ? "Live" : "Replay"} · ${symName(symbol)} · ${tf}`);
     els.status.title = `${els.status.title} (shown in ${Math.round(performance.now() - t0)} ms)`;
     updateBubbleInfo();
     updateLegend(lastCrosshair);
@@ -1467,9 +1495,13 @@ function syncReplay() {
   syncDom();
   syncModeSwitch();
   els.lvToggle.classList.toggle("active", isLive(replay));
-  document.getElementById("source")!.textContent = isLive(replay)
-    ? "Live · Binance USDT-M futures (fstream.binance.com), finished days from data.binance.vision"
-    : "Historical · Binance USDT-M futures (data.binance.vision)";
+  const inst = meta.symbols[state.symbol], src = meta.providers[inst.provider];
+  document.getElementById("source")!.textContent = (isLive(replay)
+    ? `Live · ${inst.venue} (${src.live_host})` + (src.archive_host ? `, finished days from ${src.archive_host}`
+      : ", no trade archive: time before recording shows as 1-minute candles")
+    : `Historical · ${inst.venue} (${src.archive_host ?? "no trade archive: use Live"})`)
+    + (inst.is_proxy ? ` · ${inst.symbol} is a proxy perpetual, not the underlying market's own data` : "");
+  syncProxyNote();
   const r = isLive(replay) ? null : (replay as Replay | null);
   els.rpToggle.classList.toggle("active", !!r || !els.rpBar.classList.contains("hidden"));
   for (const b of [els.rpReset, els.rpPlay, els.rpStep]) b.disabled = !r || (b !== els.rpReset && r.ended && !r.playing);
@@ -1570,13 +1602,15 @@ function updateLegend(param: MouseEventParams | null) {
   const cls = c.c[i] >= c.o[i] ? "up" : "down";
   const chg = ((c.c[i] - c.o[i]) / c.o[i]) * 100;
   els.legend.innerHTML =
-    `<span class="sym">${state.symbol} · ${state.tf}</span>` +
+    `<span class="sym">${symName(state.symbol)} · ${state.tf}</span>` +
+    (meta.symbols[state.symbol] ? badgeHtml(meta, meta.symbols[state.symbol]) : "") +
     `<span>O <b class="${cls}">${c.o[i].toFixed(p)}</b></span>` +
     `<span>H <b class="${cls}">${c.h[i].toFixed(p)}</b></span>` +
     `<span>L <b class="${cls}">${c.l[i].toFixed(p)}</b></span>` +
     `<span>C <b class="${cls}">${c.c[i].toFixed(p)}</b></span>` +
     `<span><b class="${cls}">${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%</b></span>` +
-    `<span>Trades <b>${c.n[i].toLocaleString()}</b></span>` +
+    (c.nocount?.[i] ? `<span title="${UNAVAILABLE.count}">Trades <b class="na">n/a</b></span>`
+      : `<span>Trades <b>${c.n[i].toLocaleString()}</b></span>`) +
     vwapText(c.t[i]) +
     maText(c.t[i]) +
     footprintCellText(param, c.t[i]) +
@@ -1662,6 +1696,56 @@ function footprintCellText(param: MouseEventParams | null, time: number): string
 }
 
 // ------------------------------------------------------------------ init
+let picker: SymbolPicker | null = null;
+
+/** Proxy perpetuals carry a note above the chart, always, while they are shown (it cannot be closed). */
+function proxyNoteText(s: SymbolInfo): string {
+  const what = s.kind === "hip3"
+    ? `a HIP-3 perpetual on ${s.venue}, priced by its builder's own oracle`
+    : `a TradFi perpetual on ${s.venue}, priced by the exchange's own index`;
+  const etf = s.kind === "tradfi" && s.underlying === "EQUITY"
+    ? " Equity contracts such as QQQUSDT and SPYUSDT follow ETFs (QQQ, SPY), not the Nasdaq-100 or S&P 500 indexes." : "";
+  return `${s.display} is a proxy: ${what}. It is not CME, Nasdaq or exchange data for the underlying.${etf}`;
+}
+
+function syncProxyNote() {
+  const s = meta?.symbols[state?.symbol];
+  els.proxyNote.classList.toggle("hidden", !s?.is_proxy);
+  if (s?.is_proxy) els.proxyNote.innerHTML = `<b>Proxy</b> ${proxyNoteText(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!)}`;
+}
+
+/** Can this instrument's history be downloaded? (Without an archive, history only exists as recorded live data.) */
+function hasArchive(key: string): boolean {
+  const s = meta?.symbols[key];
+  return !!s && !!meta.providers[s.provider]?.archive_host;
+}
+
+/** Where the current instrument trades, as people name it ("Binance USD-M futures", "Hyperliquid HIP-3 · XYZ"). */
+function venue(): string {
+  return meta?.symbols[state.symbol]?.venue ?? "the exchange";
+}
+
+/** What people see for an instrument key ("binance-usdm:BTCUSDT" -> "BTCUSDT"). */
+function symName(key: string): string {
+  return meta?.symbols[key]?.display ?? key;
+}
+
+/** The symbol list: per provider, crypto first, then TradFi proxy perpetuals; each by 24 h volume (the server's order). */
+function fillSymbolList() {
+  const groups = new Map<string, HTMLOptGroupElement>();
+  for (const s of Object.values(meta.symbols)) {
+    const label = `${s.venue} · ${s.kind === "tradfi" ? "TradFi proxies" : s.kind === "hip3" ? "HIP-3 markets (proxies)" : "Crypto"}`;
+    let g = groups.get(label);
+    if (!g) {
+      g = document.createElement("optgroup");
+      g.label = label;
+      groups.set(label, g);
+      els.symbol.append(g);
+    }
+    g.append(new Option(s.is_proxy ? `${s.display} (proxy)` : s.display, s.key));
+  }
+}
+
 async function init() {
   try {
     meta = await getMeta();
@@ -1670,14 +1754,15 @@ async function init() {
     return;
   }
   $("version").textContent = meta.version;
-  for (const s of Object.keys(meta.symbols)) els.symbol.add(new Option(s, s));
+  fillSymbolList();
+  picker = new SymbolPicker(meta, els.symbol, els.symBtn, els.symPop);
   buildTimeframeButtons();
   buildPaneToggles();
 
   const fromUrl = readUrl();
   const y = yesterdayUtc();
   state = {
-    symbol: fromUrl.symbol && meta.symbols[fromUrl.symbol] ? fromUrl.symbol : "BTCUSDT",
+    symbol: resolveSymbol(meta, fromUrl.symbol) ?? meta.default,
     start: fromUrl.start ?? y,
     end: fromUrl.end ?? fromUrl.start ?? y,
     tf: fromUrl.tf && meta.timeframes.includes(fromUrl.tf) ? fromUrl.tf : "1m",
@@ -1740,7 +1825,8 @@ async function init() {
   // while live, another symbol switches right away (history waits for Load, as the dates may change too)
   els.symbol.onchange = () => { if (isLive(replay)) { state.symbol = els.symbol.value; els.symbol.blur(); startLive(); } };
   els.load.onclick = () => {
-    if (isLive(replay) || state.live) {
+    if (isLive(replay) || state.live || !hasArchive(els.symbol.value)) {
+      // (no archive to download: its history is what live mode recorded, so Load shows it live)
       // in live mode Load restarts live with the chosen symbol and days back
       state.symbol = els.symbol.value;
       const today = Math.floor(Date.now() / 86400000) * 86400;
@@ -1867,6 +1953,18 @@ async function init() {
   els.lvExit.onclick = () => exitReplay();
   els.lvLatest.onclick = () => { chart.timeScale().scrollToRealTime(); els.lvLatest.classList.add("hidden"); };
   els.lvDays.onchange = () => { state.ld = Number(els.lvDays.value); els.lvDays.blur(); startLive(); };
+  els.lvRecord.onclick = async () => {
+    const on = !els.lvRecord.classList.contains("active");
+    els.lvRecord.blur();
+    try {
+      await setRecording(state.symbol, on);
+      els.lvRecord.classList.toggle("active", on);
+      els.lvRecord.textContent = on ? "\u25CF Recording" : "\u25CF Record";
+      setStatus(on ? `Recording ${symName(state.symbol)} while StrixCharts runs (also with the chart closed)` : `Stopped recording ${symName(state.symbol)}`);
+    } catch (e) {
+      setStatus(`Recording could not be ${on ? "started" : "stopped"}: ${(e as Error).message}`, true);
+    }
+  };
   els.lvFill.onchange = () => {
     state.lfh = els.lvFill.value === "all" ? null : Number(els.lvFill.value);
     els.lvFill.blur();
@@ -1938,7 +2036,7 @@ async function init() {
     els.domToggle.blur();
     if (!isLive(replay)) {
       // (history / replay: nothing to show; the setting stays as it is for the next time live runs)
-      setStatus("The order book ladder works in live mode only: Binance does not provide order book history for free. Press Live to see it.");
+      setStatus(`The order book ladder works in live mode only: ${venue()} does not provide order book history for free. Press Live to see it.`);
       return;
     }
     state.dom = !state.dom;
@@ -1948,7 +2046,7 @@ async function init() {
   els.hmToggle.onclick = () => {
     els.hmToggle.blur();
     if (!isLive(replay)) {
-      setStatus("The liquidity heatmap (beta) works in live mode only: Binance does not provide order book history for free. Press Live to see it.");
+      setStatus(`The liquidity heatmap (beta) works in live mode only: ${venue()} does not provide order book history for free. Press Live to see it.`);
       return;
     }
     state.hm = !state.hm;
@@ -1984,6 +2082,11 @@ async function init() {
     if (picking && e.time !== undefined) startReplay(e.time as number, currentWindow());
   });
   window.addEventListener("keydown", (e) => {
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !/^(INPUT|SELECT|TEXTAREA)$/.test((e.target as HTMLElement).tagName)) {
+      e.preventDefault();
+      picker?.open();
+      return;
+    }
     if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && !/^(INPUT|SELECT|TEXTAREA)$/.test((e.target as HTMLElement).tagName)
       && !els.domPanel.classList.contains("hidden")) ladder.recentre();
     if (e.key === "Escape" && picking) {

@@ -107,16 +107,16 @@ check(tried >= 1 && same === tried, `after the full copy the book equals Binance
 ref.ws.close();
 
 // symbol switch: ETH (its own grouping), then back to BTC
-await b.ev("const e=document.getElementById('symbol');e.value='ETHUSDT';e.dispatchEvent(new Event('change'));return 1");
+await b.ev("const e=document.getElementById('symbol');e.value='binance-usdm:ETHUSDT';e.dispatchEvent(new Event('change'));return 1");
 b.symbol = "ETHUSDT";
 ref = referenceBook("ETHUSDT");
-for (let i = 0; i < 60; i++) { await sleep(500); const ok = await b.ev("const r=window.orderflow.replay,l=window.orderflow.ladder;return !!(r&&r.plan&&r.plan.symbol==='ETHUSDT'&&l.feed&&l.feed.book===r.book&&l.feed.book.valid)"); if (ok && ref.ready) break; }
+for (let i = 0; i < 60; i++) { await sleep(500); const ok = await b.ev("const r=window.orderflow.replay,l=window.orderflow.ladder;return !!(r&&r.plan&&r.plan.symbol==='binance-usdm:ETHUSDT'&&l.feed&&l.feed.book===r.book&&l.feed.book.valid)"); if (ok && ref.ready) break; }
 const grp = await b.ev("return document.getElementById('dom-group').value");
 [same, tried] = await compareMoments(b, ref, "ETH", 3, 5000);
 check(tried >= 2 && same === tried && grp === "0.1", `after switching to ETHUSDT: grouping ${grp} (its default), book equals Binance's at ${same} of ${tried} moments`);
 await b.shot("dom_eth");
 ref.ws.close();
-await b.ev("const e=document.getElementById('symbol');e.value='BTCUSDT';e.dispatchEvent(new Event('change'));return 1");
+await b.ev("const e=document.getElementById('symbol');e.value='binance-usdm:BTCUSDT';e.dispatchEvent(new Event('change'));return 1");
 await sleep(6000);
 const back = await b.ev("const r=window.orderflow.replay,l=window.orderflow.ladder;return JSON.stringify({sym:r.plan.symbol,valid:l.feed.book.valid,group:document.getElementById('dom-group').value,rows:l.shown.length})");
 console.log("back to BTC:", back);

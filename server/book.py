@@ -17,7 +17,7 @@ import time
 
 import websockets
 
-from .config import BINANCE_DEPTH_WS
+from .providers import binance_usdm
 
 IDLE_STOP_S = 30   # stop following the book this long after the last browser stopped looking
 KEEP_SHARE = 0.05  # levels further than 5% from the price are dropped now and then (they only grow the book)
@@ -77,7 +77,7 @@ class DepthBook:
 
     # ---------------------------------------------------------------- Binance
     async def run(self):
-        url = f"{BINANCE_DEPTH_WS}/{self.svc.symbol.lower()}@depth@100ms"
+        url = binance_usdm.depth_ws_url(self.svc.symbol)
         backoff = 1.0
         while True:
             if self.idle_since is not None and time.monotonic() - self.idle_since > IDLE_STOP_S:

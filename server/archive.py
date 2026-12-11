@@ -1,4 +1,7 @@
-"""Download Binance USDT-M futures aggTrades archives and turn them into the compact day store.
+"""Download Binance USD-M futures aggTrades archives and turn them into the compact day store.
+
+Functions take an instrument key ("binance-usdm:BTCUSDT", see instruments.py). Only Binance USD-M has a free daily
+trade archive; for other providers there is no history to download.
 
 Flow per day: download zip (checksum verified) -> read trades -> store.build_day (verified)
 -> delete the zip. Days saved by m01/m02 (data/trades/*.parquet) are migrated without re-downloading.
@@ -18,8 +21,10 @@ import httpx
 import polars as pl
 import truststore
 
-from . import store
-from .config import ARCHIVE_BASE, OLD_TRADES_DIR, RAW_DIR, TMP_DIR
+from . import paths, store
+from .normalized import check_trades
+from .config import DATA_DIR, OLD_TRADES_DIR, TMP_DIR
+from .providers import binance_usdm
 
 Progress = Callable[[str, float | None], None]  # (message, fraction 0..1 or None)
 
@@ -31,27 +36,29 @@ class ArchiveError(Exception):
     pass
 
 
-def _lock_for(symbol: str, day: str) -> threading.Lock:
+def _lock_for(key: str, day: str) -> threading.Lock:
     with _locks_guard:
-        return _day_locks.setdefault((symbol, day), threading.Lock())
+        return _day_locks.setdefault((key, day), threading.Lock())
 
 
 def day_range(start: date, end: date) -> list[date]:
     return [start + timedelta(days=i) for i in range((end - start).days + 1)]
 
 
-def old_trades_path(symbol: str, day: str) -> Path:
-    return OLD_TRADES_DIR / symbol / f"{day}.parquet"
+def old_trades_path(key: str, day: str) -> Path:
+    """Days saved by m01/m02 (Binance only, before providers existed)."""
+    return OLD_TRADES_DIR / paths.split_key(key)[1] / f"{day}.parquet"
 
 
-def is_cached(symbol: str, day: str) -> bool:
-    return store.is_complete(symbol, day)
+def is_cached(key: str, day: str) -> bool:
+    return store.is_complete(key, day)
 
 
-def _download(symbol: str, day: str, progress: Progress) -> Path:
-    name = f"{symbol}-aggTrades-{day}.zip"
-    url = f"{ARCHIVE_BASE}/{symbol}/{name}"
-    dest = RAW_DIR / symbol / name
+def _download(key: str, day: str, progress: Progress) -> Path:
+    symbol = paths.split_key(key)[1]
+    url = binance_usdm.archive_url(symbol, day)
+    name = url.rsplit("/", 1)[1]
+    dest = paths.raw_dir(key) / name
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -90,8 +97,8 @@ def _download(symbol: str, day: str, progress: Progress) -> Path:
     return dest
 
 
-def _read_zip(symbol: str, day: str, zip_path: Path) -> pl.DataFrame:
-    work = TMP_DIR / f"{symbol}-{day}"
+def _read_zip(key: str, day: str, zip_path: Path) -> pl.DataFrame:
+    work = TMP_DIR / f"{paths.days_dir(key).parent.parent.name}-{paths.days_dir(key).name}-{day}"  # (no ":" on disk)
     work.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(zip_path) as zf:
@@ -130,41 +137,45 @@ def _read_zip(symbol: str, day: str, zip_path: Path) -> pl.DataFrame:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if df.height == 0:
-        raise ArchiveError(f"Archive for {symbol} {day} is empty.")
-    return df
+        raise ArchiveError(f"Archive for {paths.split_key(key)[1]} {day} is empty.")
+    return check_trades(df, f"archive {key} {day}")
 
 
 def cleanup_raw() -> int:
     """Delete downloaded zips (and m01/m02 files) whose day is already in the new store. Returns bytes freed."""
     freed = 0
-    for z in RAW_DIR.glob("*/*-aggTrades-*.zip"):
+    for z in DATA_DIR.glob(f"{binance_usdm.ID}/raw/*/*-aggTrades-*.zip"):
         symbol, day = z.parent.name, z.stem.rsplit("-aggTrades-", 1)[-1]
-        if is_cached(symbol, day):
+        if is_cached(f"{binance_usdm.ID}:{symbol}", day):
             freed += z.stat().st_size
             z.unlink(missing_ok=True)
     for f in OLD_TRADES_DIR.glob("*/*.parquet"):
-        if is_cached(f.parent.name, f.stem):
+        if is_cached(f"{binance_usdm.ID}:{f.parent.name}", f.stem):
             freed += f.stat().st_size
             f.unlink(missing_ok=True)
     return freed
 
 
-def ensure_day(symbol: str, day: str, progress: Progress) -> None:
+def ensure_day(key: str, day: str, progress: Progress) -> None:
     """Make sure one day is in the store. Raw inputs are deleted once the day is built and verified."""
-    with _lock_for(symbol, day):
-        if is_cached(symbol, day):
+    provider, symbol = paths.split_key(key)
+    if provider != binance_usdm.ID:
+        raise ArchiveError(f"{symbol} has no trade archive to download. Press Live (with Days back) to see the time "
+                           "this app recorded, with 1-minute candles for the rest; Record keeps it recording.")
+    with _lock_for(key, day):
+        if is_cached(key, day):
             return
-        old = old_trades_path(symbol, day)
+        old = old_trades_path(key, day)
         try:
             if old.exists():
                 progress(f"Upgrading stored data for {symbol} {day}...", None)
-                store.build_day(symbol, day, pl.read_parquet(old))
+                store.build_day(key, day, pl.read_parquet(old))
                 old.unlink(missing_ok=True)
             else:
                 # (days stored by m03-m07 come through here too: they lack data the replay needs)
-                zip_path = _download(symbol, day, progress)
+                zip_path = _download(key, day, progress)
                 progress(f"Processing {symbol} {day}...", None)
-                store.build_day(symbol, day, _read_zip(symbol, day, zip_path))
+                store.build_day(key, day, _read_zip(key, day, zip_path))
                 zip_path.unlink(missing_ok=True)
         except store.StoreError as e:
             raise ArchiveError(str(e)) from e

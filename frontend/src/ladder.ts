@@ -20,14 +20,25 @@ const C = {
 };
 const FLASH_MS = 800;
 
-/** Price groupings (in price) per symbol; the first of each list is the default. Others: from the tick. */
-export const GROUPINGS: Record<string, { def: number; list: number[] }> = {
-  BTCUSDT: { def: 1, list: [0.1, 0.5, 1, 5, 10, 25, 50] },
-  ETHUSDT: { def: 0.1, list: [0.01, 0.05, 0.1, 0.5, 1, 5] },
-  SOLUSDT: { def: 0.01, list: [0.01, 0.02, 0.05, 0.1, 0.5] },
-};
-export function groupings(symbol: string, tick: number) {
-  return GROUPINGS[symbol] ?? { def: tick * 10, list: [1, 5, 10, 50, 100].map((k) => Number((k * tick).toFixed(10))) };
+/**
+ * Price groupings for an instrument, from its tick and a recent price (no per-symbol table): the default is about
+ * one ten-thousandth of the price's order of magnitude (BTC ~47,000 -> 1, ETH ~1,450 -> 0.1, SOL ~58 -> 0.01), never
+ * below the tick; the list runs 1-2-5 steps from the tick to 50 times the default.
+ */
+export function groupings(tick: number, refPrice: number | null) {
+  const round = (v: number) => Number(v.toFixed(10));
+  if (!refPrice || !(refPrice > 0)) return { def: round(tick * 10), list: [1, 5, 10, 50, 100].map((k) => round(k * tick)) };
+  const ticks = (v: number) => Math.max(1, Math.round(v / tick));
+  const def = round(ticks(10 ** (Math.floor(Math.log10(refPrice)) - 4)) * tick);
+  const list = new Set<number>();
+  for (let e = Math.floor(Math.log10(tick)); 10 ** e <= def * 50 * 1.0001; e++) {
+    for (const m of [1, 2, 5]) {
+      const v = m * 10 ** e;
+      if (v >= tick * 0.9999 && v <= def * 50 * 1.0001 && Math.abs(v / tick - Math.round(v / tick)) < 1e-6) list.add(round(v));
+    }
+  }
+  list.add(def);
+  return { def, list: [...list].sort((a, b) => a - b) };
 }
 
 export interface LadderFeed {
@@ -36,6 +47,8 @@ export interface LadderFeed {
   /** the symbol's tick and display decimals */
   tick: number;
   precision: number;
+  /** what to say while today's volume misses time (default: it is being filled in) */
+  incompleteNote?: string;
 }
 
 export class Ladder {
@@ -248,7 +261,7 @@ export class Ladder {
     ctx.fillStyle = "rgba(255,255,255,0.06)";
     for (let i = 1; i < xs.length; i++) ctx.fillRect(Math.round(xs[i]), 0, 1, H);
     this.note.classList.toggle("hidden", !today.incomplete);
-    if (today.incomplete) this.note.textContent = "Volume today: still filling in (striped part of the chart)";
+    if (today.incomplete) this.note.textContent = this.feed?.incompleteNote ?? "Volume today: still filling in (striped part of the chart)";
     this.shown = vals;
     this.drawMs = performance.now() - t0;
   }

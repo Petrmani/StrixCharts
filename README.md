@@ -3,7 +3,8 @@
 <img src="frontend/public/owl-192.png" width="96" align="right" alt="StrixCharts owl">
 
 
-Free order flow charts for Binance USDT-M futures (BTCUSDT, ETHUSDT and SOLUSDT): footprint candles, big trades,
+Free order flow charts for every Binance USDT-M and Hyperliquid perpetual (crypto, TradFi proxies and HIP-3 markets
+such as xyz:GOLD or xyz:XYZ100): footprint candles, big trades,
 volume / delta / CVD, VWAP, volume profiles, moving averages, drawing tools, a bar-by-bar replay, live charts, an
 order book ladder (DOM) and a liquidity heatmap (beta). It runs on your own computer and shows in your web browser.
 No account, no subscription, nothing to install system-wide.
@@ -23,6 +24,18 @@ StrixCharts is free. If you want to support my work, you can leave a tip at **[k
 - Access to Binance from your country (see [Limits](#limits)).
 
 You do not need Python, Node.js or any programming knowledge. You never have to type anything in a terminal.
+
+## Desktop app (Windows)
+
+Run **StrixCharts-Setup-<version>.exe**. It installs for your user only (no administrator rights needed) and adds a
+Start menu and desktop shortcut. The app opens in its own window; nothing opens in your browser. The installer is not
+signed yet, so Windows SmartScreen may warn: **More info**, then **Run anyway**.
+
+- Your data (downloaded days, recordings, drawings) is kept in `%LOCALAPPDATA%\StrixCharts\data`. Uninstalling keeps
+  it; delete that folder to remove it too.
+- The window only talks to the app's own local server, which accepts requests from that window alone.
+
+The rest of this guide applies to the desktop app as well (its folder is the data folder above).
 
 ## Start it
 
@@ -88,7 +101,15 @@ The [feature guide](#feature-guide) further down explains each one in detail.
 
 ## Limits
 
-- **Binance USDT-M futures only**, and only BTCUSDT, ETHUSDT and SOLUSDT. No spot, no other exchanges.
+- **Binance USDT-M and Hyperliquid perpetuals** (both lists come from the exchanges when the app starts). No spot.
+  The two exchanges' data is kept apart and never mixed.
+- **Hyperliquid gives no past trades.** Footprints, big trades, delta and CVD exist only for the time StrixCharts was
+  connected; earlier time shows 1-minute candles (striped) with those values marked n/a, never as zero. Press **Record**
+  in the live bar to keep a market recording while the app runs, also with its chart closed. If the connection drops,
+  that stretch stays candles only. Hyperliquid's order book has 20 levels a side and is refreshed once a second.
+- **HIP-3 markets are proxies** too (xyz:GOLD, xyz:XYZ100, ...): perpetuals a builder runs on its own price feed.
+- **TradFi perpetuals are proxies.** QQQUSDT and SPYUSDT track ETFs, XAUUSDT, XAGUSDT and CLUSDT track commodities:
+  they are Binance's own markets, not CME, Nasdaq or exchange data for the underlying.
 - **Binance is blocked in some countries** (for example the USA). If Binance does not
   answer from where you are, the app says so. Days already downloaded keep working; a VPN is your own decision
   and responsibility.
@@ -110,16 +131,19 @@ data to Binance (data.binance.vision for the archive, fapi / fstream.binance.com
 
 | Folder | What it is |
 |---|---|
-| `data/days/` | The downloaded days, converted (about 4-12 MB per BTC day). Safe to delete: they are downloaded again when needed. |
-| `data/live/` | Trades fetched live for days the archive does not have yet. Deleted by itself once the archive is in. |
-| `data/drawings/` | Your drawings, one file per symbol. Keep this one. |
+| `data/binance-usdm/days/` | The downloaded days, converted (about 4-12 MB per BTC day). Safe to delete: they are downloaded again when needed. |
+| `data/binance-usdm/live/` | Trades fetched live for days the archive does not have yet. Deleted by itself once the archive is in. |
+| `data/binance-usdm/drawings/` | Your drawings, one file per symbol. Keep this one. |
+| `data/hyperliquid/live/` | Hyperliquid trades recorded live. They are its only history: keep them. |
+| `data/hyperliquid/drawings/` | Drawings of Hyperliquid markets. Keep this one. |
+| `data/app.sqlite3` | The list of instruments, refreshed from Binance at every start. Safe to delete. |
 | `data/client_errors.log` | Technical details if something failed in the page (helps fixing it). Safe to delete. |
 | `.venv/`, `.tools/` | The private copy of Python made by the first start. Deleted = set up again at the next start. |
 | `web/` | The app the browser loads (ready made). |
 | `server/` | The part that downloads and prepares the data. |
 
-To free disk space, close the app and delete folders inside `data/days`, or the whole `data` folder except
-`data/drawings`.
+To free disk space, close the app and delete folders inside `data/binance-usdm/days`, or the whole `data` folder
+except `data/binance-usdm/drawings`.
 
 ## Feature guide
 
@@ -179,7 +203,7 @@ To free disk space, close the app and delete folders inside `data/days`, or the 
   - line thickness is in screen pixels; notes, price tags and handles grow with the **Text** size,
   - the bin clears all drawings of the symbol; **Undo** brings them back for 10 seconds,
   - drawings belong to the symbol and sit at a price and a time, so they stay in place on every timeframe, in
-    history, replay and live. They are saved in `data/drawings`, with their styles, and are still there after a
+    history, replay and live. They are saved in `data/binance-usdm/drawings`, with their styles, and are still there after a
     restart.
 - **Replay** plays a day back as it happened:
   - press **Replay** in the **History | Replay | Live** switch and click a candle (it starts at its open; Esc
@@ -211,7 +235,7 @@ To free disk space, close the app and delete folders inside `data/days`, or the 
     last 5% stays free for what the chart is waiting for (another symbol, the clock, 1-minute candles), so switching
     never waits behind the filling.
     If Binance ever answers "too many requests", all requests stop for as long as it asks. If Binance fails for a
-    while, what already arrived is kept and filling carries on. Everything filled is saved in `data/live`,
+    while, what already arrived is kept and filling carries on. Everything filled is saved in `data/binance-usdm/live`,
     so a restart only fetches what is missing. Binance hands out single trades for the last 2 days only,
   - if the connection drops it says so, reconnects by itself and fetches exactly the missed trades,
   - when a new day's archive comes out (usually 07:00-08:30 UTC), that day switches over to it by itself,
@@ -267,6 +291,14 @@ Each day is downloaded as a zip, converted, checked, and then the zip is deleted
 That is roughly 4-9 MB per BTCUSDT day (12 MB on a wild day like 2025-10-10).
 
 ## For developers
+
+Windows installer: `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1` builds the frontend, the
+server as one folder with PyInstaller, and the Electron app with its NSIS installer into `dist\desktop`.
+`node tests\desktop_check.mjs dist\desktop\win-unpacked\StrixCharts.exe` checks the built app (window, no Node.js in
+the page, Content-Security-Policy, no internet from the page, 403 without the launch token, data folder, the server
+stopping with the app). In development, `cd desktop && npm install && npm start` runs the window around
+`python -m server` (set STRIX_PYTHON to the Python with the app's requirements).
+
 
 ```
 cd frontend

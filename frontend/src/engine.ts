@@ -9,9 +9,11 @@
  * volume, trade and order counts, the running delta's extremes, the volume at each price, and its big orders.
  * Everything below only ever ADDS slices, so any slice length gives the same result.
  *
- * Slices built from Binance's 1-minute candles (for time whose single trades are not loaded yet) carry flag 1: they
- * give exact candles, volume, delta, CVD closes and VWAP, but no price rows or orders, so whatever needs those is
- * reported as incomplete.
+ * Slices built from 1-minute candles (for time whose single trades are not loaded yet) carry flag CANDLE: they give
+ * exact candles and volume, but no price rows or orders, so whatever needs those is reported as incomplete. Binance's
+ * candles also give the buy/sell split and quote volume (so delta, CVD closes and VWAP stay exact). A provider whose
+ * candles lack them sets NO_SPLIT / NO_QUOTE / NO_COUNT as well: delta, CVD, VWAP or the trade count over that time
+ * are then "not available" (shown as gaps, never as zero). CVD starts again from zero after such a stretch.
  *
  * Prices and quantities are whole numbers of the smallest unit (price * 10^dp, quantity * 10^dq): sums are exact.
  */
@@ -23,9 +25,17 @@ export interface Feed {
   cp: Int32Array; cb: Uint32Array; cs: Uint32Array;
   bigMs: Float64Array; bigVwap: Float64Array; bigQ: Float64Array;
   bigPmin: Int32Array; bigPmax: Int32Array; bigN: Uint32Array; bigSell: Uint32Array;
-  /** Optional: 1 = slice made from a 1-minute candle; qv = its quote volume (sum of price x quantity). */
+  /** Optional: a SLICE bit set (0 = single trades); qv = a candle slice's quote volume (sum of price x quantity). */
   flag?: Uint8Array; qv?: Float64Array;
 }
+
+/** What a slice lacks (Feed.flag bits). Every candle slice has CANDLE; the others say which values are unknown. */
+export const SLICE = {
+  CANDLE: 1,    // made from a candle: no price rows, no orders, no intrabar delta
+  NO_SPLIT: 2,  // no buy/sell split: bv holds the whole volume, sv is 0; delta and CVD unknown
+  NO_QUOTE: 4,  // no quote volume: VWAP unknown
+  NO_COUNT: 8,  // no trade count
+} as const;
 
 export interface Candles {
   t: number[]; o: number[]; h: number[]; l: number[]; c: number[];
@@ -33,7 +43,18 @@ export interface Candles {
   cvd_o: number[]; cvd_h: number[]; cvd_l: number[]; cvd_c: number[];
   /** 1 = (partly) made from 1-minute candles: no price rows, no orders (engine candles only). */
   inc?: number[];
+  /** 1 = (partly) without a buy/sell split: buy, sell, delta and CVD not available (their numbers mean nothing). */
+  nosplit?: number[];
+  /** 1 = (partly) without a trade count: `n` means nothing. */
+  nocount?: number[];
 }
+
+/** Why a value is missing, for legends. */
+export const UNAVAILABLE = {
+  split: "not available: the source gives no buy/sell split for this time",
+  count: "not available: the source gives no trade count for this time",
+  quote: "not available: the source gives no traded value for this time",
+};
 
 export interface BigDay { t: number; orders: number; floor: number; thresholds: Record<string, number> }
 export interface BigTrades {
@@ -114,6 +135,8 @@ export class Engine {
   cumV = f64(); cumPV = f64(); cumPV2 = f64();
   /** flag per slice, and how many flagged slices there are up to and including slice i */
   flag = u8(); cumFlag = f64(); qv = f64();
+  /** how many slices without quote volume there are up to and including slice i (VWAP unknown over them) */
+  cumNoQuote = f64();
 
   /** Every order taken in (time order): from replays only the big ones, live all of them. */
   ordT = f64(); ordQ = f64(); ordQU = f64(); ordN = u32(); ordP = f64(); ordPmin = i32(); ordPmax = i32(); ordSell = u8();
@@ -156,9 +179,12 @@ export class Engine {
       let PV = this.cumPV.len ? this.cumPV.a[this.cumPV.len - 1] : 0;
       let PV2 = this.cumPV2.len ? this.cumPV2.a[this.cumPV2.len - 1] : 0;
       let F = this.cumFlag.len ? this.cumFlag.a[this.cumFlag.len - 1] : 0;
+      let NQ = this.cumNoQuote.len ? this.cumNoQuote.a[this.cumNoQuote.len - 1] : 0;
       for (let i = i0; i < i1; i++) {
         const flagged = f.flag ? f.flag[i] : 0;
-        if (flagged) {
+        if (flagged & SLICE.NO_QUOTE) {
+          F++; NQ++;  // no traded value: VWAP over this time is unknown (VwapView checks cumNoQuote)
+        } else if (flagged) {
           // 1-minute candle: volume and quote volume give the VWAP exactly; the spread (bands) is unknown
           const v = (f.bv[i] + f.sv[i]) / this.qScale;
           V += v; PV += f.qv![i] - this.pRef * v; F++;
@@ -168,7 +194,8 @@ export class Engine {
           V += v; PV += d * v; PV2 += d * d * v;
         }
         this.cumV.push(V); this.cumPV.push(PV); this.cumPV2.push(PV2);
-        this.flag.push(flagged); this.cumFlag.push(F); this.qv.push(flagged ? f.qv![i] : 0);
+        this.flag.push(flagged); this.cumFlag.push(F); this.cumNoQuote.push(NQ);
+        this.qv.push(flagged && !(flagged & SLICE.NO_QUOTE) ? f.qv![i] : 0);
         const book = this.dayOf(f.ts[i]);
         book.info.orders += f.no[i];
         touched.add(book);
@@ -292,6 +319,12 @@ export class Engine {
     return this.cumFlag.a[i1 - 1] - (i0 > 0 ? this.cumFlag.a[i0 - 1] : 0) > 0;
   }
 
+  /** Are any of slices i0..i1-1 without quote volume (VWAP unknown over them)? */
+  noQuote(i0: number, i1: number): boolean {
+    if (i1 <= i0) return false;
+    return this.cumNoQuote.a[i1 - 1] - (i0 > 0 ? this.cumNoQuote.a[i0 - 1] : 0) > 0;
+  }
+
   /** Time ranges made from 1-minute candles, merged (for marking them on the chart). */
   flaggedRanges(): [number, number][] {
     const out: [number, number][] = [];
@@ -382,9 +415,9 @@ export class Engine {
     for (let i = k; i < this.cumV.len; i++) { this.cumV.a[i] -= v; this.cumPV.a[i] -= pv; this.cumPV2.a[i] -= pv2; }
     for (const c of [this.ts, this.o, this.h, this.l, this.c, this.dhi, this.dlo]) c.drop(k);
     for (const c of [this.bv, this.sv, this.n, this.no]) c.drop(k);
-    const f = k ? this.cumFlag.a[k - 1] : 0;
-    for (let i = k; i < this.cumFlag.len; i++) this.cumFlag.a[i] -= f;
-    for (const c of [this.cellEnd, this.cumV, this.cumPV, this.cumPV2, this.cumFlag, this.qv]) c.drop(k);
+    const f = k ? this.cumFlag.a[k - 1] : 0, nq = k ? this.cumNoQuote.a[k - 1] : 0;
+    for (let i = k; i < this.cumFlag.len; i++) { this.cumFlag.a[i] -= f; this.cumNoQuote.a[i] -= nq; }
+    for (const c of [this.cellEnd, this.cumV, this.cumPV, this.cumPV2, this.cumFlag, this.cumNoQuote, this.qv]) c.drop(k);
     this.flag.drop(k);
     // orders of the dropped days go too (their bubbles stay listed); later days' books refer to positions: shift them
     const T = this.ordT.a;
@@ -558,6 +591,8 @@ export class CandleView {
   private cvd0: number; // CVD carried over from history
   private bvU = 0;
   private svU = 0;
+  /** a candle without buy/sell split was passed: CVD starts again from zero at the next known slice */
+  private afterGap = false;
 
   private e: Engine;
   tf: number;
@@ -580,9 +615,11 @@ export class CandleView {
     for (let i = this.pos; i < e.ts.len; i++) {
       const ts = e.ts.a[i], t = Math.floor(ts / this.tf) * this.tf;
       let k = x.t.length - 1;
+      const fl = e.flag.a[i], nosplit = (fl & SLICE.NO_SPLIT) !== 0;
       if (this.reset === "day" && (i > 0 ? Math.floor(e.ts.a[i - 1] / DAY) : -1) !== Math.floor(ts / DAY)) {
         this.cvd = 0; this.cvd0 = 0;
       }
+      if (!nosplit && this.afterGap) { this.cvd = 0; this.cvd0 = 0; this.afterGap = false; } // CVD starts again
       const start = this.cvd0 + this.cvd / qs;
       const o = e.o.a[i] / ps, h = e.h.a[i] / ps, l = e.l.a[i] / ps, c = e.c.a[i] / ps;
       if (k < 0 || x.t[k] !== t) {
@@ -590,6 +627,8 @@ export class CandleView {
         x.v.push(0); x.bv.push(0); x.sv.push(0); x.n.push(0);
         x.cvd_o.push(start); x.cvd_h.push(start); x.cvd_l.push(start); x.cvd_c.push(start);
         (x.inc ??= new Array(x.t.length - 1).fill(0)).push(0);
+        (x.nosplit ??= new Array(x.t.length - 1).fill(0)).push(0);
+        (x.nocount ??= new Array(x.t.length - 1).fill(0)).push(0);
         this.bvU = this.svU = 0;
         k++;
       }
@@ -599,11 +638,17 @@ export class CandleView {
       this.bvU += e.bv.a[i]; this.svU += e.sv.a[i];
       x.bv[k] = this.bvU / qs; x.sv[k] = this.svU / qs; x.v[k] = (this.bvU + this.svU) / qs;
       x.n[k] += e.n.a[i];
-      if (e.flag.a[i]) x.inc![k] = 1;
-      x.cvd_h[k] = Math.max(x.cvd_h[k], this.cvd0 + (this.cvd + e.dhi.a[i]) / qs);
-      x.cvd_l[k] = Math.min(x.cvd_l[k], this.cvd0 + (this.cvd + e.dlo.a[i]) / qs);
-      this.cvd += e.bv.a[i] - e.sv.a[i];
-      x.cvd_c[k] = this.cvd0 + this.cvd / qs;
+      if (fl) x.inc![k] = 1;
+      if (fl & SLICE.NO_COUNT) x.nocount![k] = 1;
+      if (nosplit) {
+        x.nosplit![k] = 1;     // buy/sell/delta/CVD of this candle are not available
+        this.afterGap = true;  // and CVD cannot carry on across it
+      } else {
+        x.cvd_h[k] = Math.max(x.cvd_h[k], this.cvd0 + (this.cvd + e.dhi.a[i]) / qs);
+        x.cvd_l[k] = Math.min(x.cvd_l[k], this.cvd0 + (this.cvd + e.dlo.a[i]) / qs);
+        this.cvd += e.bv.a[i] - e.sv.a[i];
+        x.cvd_c[k] = this.cvd0 + this.cvd / qs;
+      }
       if (first < 0) first = k;
     }
     this.pos = e.ts.len;
@@ -642,6 +687,10 @@ export class VwapView {
       const [v1, p1, q1] = e.cumAt(end);
       const ie = e.sliceAt(end + 1), ib = e.sliceAt(Math.max(begin, e.base - 1) + 1);
       const bandsKnown = !e.flagged(ib, ie);
+      if (e.noQuote(ib, ie)) {  // part of the window has no traded value: its VWAP is not known
+        x.t[i] = t[i]; x.vwap[i] = null; x.sd[i] = null;
+        continue;
+      }
       let v = v1, pv = p1, pv2 = q1;
       if (begin >= e.base) {
         const [v0, p0, q0] = e.cumAt(begin);
@@ -721,21 +770,31 @@ export function slicesFromTrades(trades: Trade[], bigMin: number, pScale: number
 }
 
 // ------------------------------------------------------------------ Binance 1-minute candles -> slices
-export interface Minutes { t: number[]; o: number[]; h: number[]; l: number[]; c: number[]; v: number[]; bv: number[]; qv: number[]; n: number[] }
+/** 1-minute candles (server/normalized.py candles_payload); bv / qv / n are null when the source does not give them. */
+export interface Minutes {
+  t: number[]; o: number[]; h: number[]; l: number[]; c: number[]; v: number[];
+  bv: number[] | null; qv: number[] | null; n: number[] | null;
+}
 
-/** One flagged slice per minute: exact OHLC, volume, delta and VWAP; no price rows, no orders, unknown intrabar delta. */
+/**
+ * One flagged slice per minute: exact OHLC and volume; no price rows, no orders, unknown intrabar delta. Delta and
+ * VWAP are exact when the candles carry the buy volume and quote volume, and flagged as unknown when they do not.
+ */
 export function minutesFeed(m: Minutes): Feed {
   const n = m.t.length;
   const I = (a: number[]) => Int32Array.from(a), z = () => new Uint32Array(n);
-  const sv = m.v.map((v, i) => v - m.bv[i]), d = m.bv.map((b, i) => b - sv[i]);
+  const bv = m.bv ?? m.v;                              // (no split: the whole volume, flagged NO_SPLIT)
+  const sv = m.bv ? m.v.map((v, i) => v - bv[i]) : new Array<number>(n).fill(0);
+  const d = m.bv ? bv.map((b, i) => b - sv[i]) : new Array<number>(n).fill(0);
+  const flag = SLICE.CANDLE | (m.bv ? 0 : SLICE.NO_SPLIT) | (m.qv ? 0 : SLICE.NO_QUOTE) | (m.n ? 0 : SLICE.NO_COUNT);
   return {
     ts: I(m.t), o: I(m.o), h: I(m.h), l: I(m.l), c: I(m.c),
     dhi: I(d.map((x) => Math.max(0, x))), dlo: I(d.map((x) => Math.min(0, x))),
-    bv: Uint32Array.from(m.bv), sv: Uint32Array.from(sv), n: Uint32Array.from(m.n), no: z(), cells: z(),
+    bv: Uint32Array.from(bv), sv: Uint32Array.from(sv), n: m.n ? Uint32Array.from(m.n) : z(), no: z(), cells: z(),
     cp: new Int32Array(0), cb: new Uint32Array(0), cs: new Uint32Array(0),
     bigMs: new Float64Array(0), bigVwap: new Float64Array(0), bigQ: new Float64Array(0),
     bigPmin: new Int32Array(0), bigPmax: new Int32Array(0), bigN: new Uint32Array(0), bigSell: new Uint32Array(0),
-    flag: new Uint8Array(n).fill(1), qv: Float64Array.from(m.qv),
+    flag: new Uint8Array(n).fill(flag), qv: m.qv ? Float64Array.from(m.qv) : new Float64Array(n),
   };
 }
 

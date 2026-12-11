@@ -1,8 +1,29 @@
 import { decodeFeed, type BigTrades, type Feed, type Minutes } from "./engine";
 export type { BigTrades } from "./engine";
 
-export interface SymbolInfo { tick: number; precision: number }
-export interface Meta { symbols: Record<string, SymbolInfo>; timeframes: string[]; version: string }
+/** One instrument of the registry (server/instruments.py); keyed by "<provider>:<symbol>". */
+export interface SymbolInfo {
+  key: string; provider: string; venue: string; symbol: string; display: string;
+  kind: "crypto" | "tradfi" | "hip3"; underlying: string; quote: string;
+  tick: number; precision: number; qty_decimals: number;
+  is_proxy: boolean; status: string; ref_price: number | null; volume_24h: number | null; listed_at: number | null;
+}
+export interface ProviderInfo {
+  venue: string; short: string; live_host: string; archive_host: string | null;
+  refreshed_at?: number | null; count?: number; error?: string | null;
+}
+export interface Meta {
+  symbols: Record<string, SymbolInfo>; default: string; providers: Record<string, ProviderInfo>;
+  timeframes: string[]; version: string;
+}
+
+/** The instrument a link names: its key, or (older links) a bare symbol that only one provider has. */
+export function resolveSymbol(meta: Meta, name: string | undefined): string | undefined {
+  if (!name) return undefined;
+  if (meta.symbols[name]) return name;
+  const hits = Object.values(meta.symbols).filter((s) => s.symbol === name);
+  return hits.length === 1 ? hits[0].key : undefined;
+}
 
 export interface Job {
   id: string;
@@ -18,6 +39,10 @@ export interface Candles {
   t: number[]; o: number[]; h: number[]; l: number[]; c: number[];
   v: number[]; bv: number[]; sv: number[]; n: number[];
   cvd_o: number[]; cvd_h: number[]; cvd_l: number[]; cvd_c: number[];
+  /** 1 = no buy/sell split for (part of) this candle: buy, sell, delta and CVD are not available. */
+  nosplit?: number[];
+  /** 1 = no trade count for (part of) this candle. */
+  nocount?: number[];
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -36,6 +61,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const getMeta = () => request<Meta>("/api/symbols");
+export const setRecording = (symbol: string, on: boolean) =>
+  request<Record<string, number>>("/api/recording", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbol, on }),
+  });
 
 export const prepare = (symbol: string, start: string, end: string) =>
   request<Job>("/api/prepare", {
@@ -108,6 +137,8 @@ export const getVwapSeconds = async (symbol: string, day: string, ref: number) =
 export interface LiveStatus {
   connected: boolean; error: string | null; notice: string; offset: number; delay: number | null; upto: number;
   disconnects: number;
+  /** the provider's name; whether it hands out past trades (else gaps stay 1-minute candles); recorded in the background */
+  provider: string; backfill: boolean; recording: boolean;
   fill: {
     hours: number | null; from: number; to: number; total: number; left: number; task: [number, number] | null; rate: number;
     /** market time filled (ms), progress in the hour being fetched (0..1), speed (x real time), seconds left */

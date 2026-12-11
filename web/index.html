@@ -5,18 +5,22 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="./strix-mark.svg" />
     <title>StrixCharts</title>
-    <script type="module" crossorigin src="./assets/index-Dm6hhRFw.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-sMFSjG0b.css">
+    <script type="module" crossorigin src="./assets/index-DvX5wN63.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-C3UtUZyg.css">
   </head>
   <body>
     <header class="toolbar">
       <div class="brand"><img class="brand-mark" src="./strix-mark.svg" alt="" />StrixCharts</div>
 
       <div class="group">
-        <label class="field">
+        <div class="field">
           <span>Symbol</span>
-          <select id="symbol"></select>
-        </label>
+          <div class="sym-picker">
+            <button id="sym-btn" class="btn sym-btn" aria-haspopup="listbox" aria-expanded="false"></button>
+            <div id="sym-pop" class="popover sym-pop hidden" role="dialog" aria-label="Choose a symbol"></div>
+          </div>
+          <select id="symbol" class="sr-only" tabindex="-1" aria-hidden="true"></select>
+        </div>
         <label class="field date-field">
           <span>From</span>
           <button class="btn date-btn" data-for="start" title="First day (UTC)"></button>
@@ -255,13 +259,15 @@
         <span id="lv-fill-text" class="lv-fill-text"></span>
         <i id="lv-stripes" class="lv-swatch hidden"></i>
         <span id="lv-panel" class="popover lv-panel hidden">
-          <span class="lv-panel-title">Filling footprints, big trades and profiles from Binance</span>
+          <span class="lv-panel-title">Filling footprints, big trades and profiles trade by trade</span>
           <span class="lv-panel-grid" id="lv-panel-grid"></span>
           <span class="pop-note"><i class="lv-swatch"></i> Striped on the chart: only 1-minute candles so far. Footprints, big trades,
             profiles, VWAP bands and CVD wicks are incomplete there until it is filled in. Newest hours come first.</span>
         </span>
       </span>
       </span>
+      <span id="lv-nofill" class="lv-fill-text hidden"><i class="lv-swatch"></i> <span id="lv-nofill-text"></span></span>
+      <button id="lv-record" class="btn hidden" title="Keep recording this market's trades while StrixCharts runs, with or without a chart open: footprints, big trades, delta and CVD of that time stay available later">&#9679; Record</button>
       <span id="lv-complete" class="lv-complete hidden" role="img" aria-label="All data loaded"
         title="All data loaded: every trade since the newest archive is here, so footprints, big trades, profiles and VWAP are complete."><svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.6 8.3l2.3 2.3 4.5-4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
       <span class="spacer"></span>
@@ -283,6 +289,8 @@
       <button id="rp-live" class="btn live-go hidden" title="The replay has reached the present: continue live">&#9679; Go live</button>
       <button id="rp-exit" class="btn">Exit replay</button>
     </div>
+
+    <div id="proxy-note" class="proxy-note hidden" role="note"></div>
 
     <div class="work">
     <main class="chart-wrap">
@@ -309,12 +317,13 @@
             <img class="welcome-owl" src="./owl-192.png" width="96" height="96" alt="StrixCharts owl" />
             <div>
               <div class="welcome-title">StrixCharts</div>
-              <div class="welcome-tag">Free order flow charts for Binance futures: footprint, big trades, replay and live.</div>
+              <div class="welcome-tag">Free order flow charts for Binance and Hyperliquid perpetuals: footprint, big trades, replay and live.</div>
               <a class="yt-link" href="https://www.youtube.com/@strix.systems" target="_blank" rel="noopener">&#9654;&#xFE0E; YouTube: @strix.systems</a>
             </div>
           </div>
           <p>Pick a symbol and a day in <b>From</b> and <b>To</b> (for example 10 Oct 2025), then press <b>Load</b>.
-            The first time, the day is downloaded from Binance's free archive: a few seconds to a minute.</p>
+            The first time, a Binance day is downloaded from its free archive: a few seconds to a minute. Hyperliquid has
+            no archive: its markets open live (press <b>/</b> to search every market).</p>
           <p>Or press <b>Live</b> to follow the market right now, with the <b>DOM</b> order book.</p>
           <p class="welcome-small">Scroll to zoom, drag to move. All times are UTC.</p>
         </div>
@@ -352,6 +361,6 @@
       <a class="foot-link yt-link" href="https://www.youtube.com/@strix.systems" target="_blank" rel="noopener" title="StrixCharts on YouTube">&#9654;&#xFE0E; YouTube</a>
       <span class="foot-brand"><img src="./strix-mark.svg" alt="" />StrixCharts <span id="version"></span></span>
     </footer>
-
+
   </body>
 </html>

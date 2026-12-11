@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import traceback
 import uuid
@@ -14,10 +15,50 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import archive, bars, live, store
-from .config import DATA_DIR, MAX_DAYS, ROOT, SYMBOLS, TEST_HOOKS, TIMEFRAMES, VERSION, WEB_DIR
+from . import archive, bars, instruments, live, normalized, paths, store
+from .config import DATA_DIR, MAX_DAYS, ROOT, TEST_HOOKS, TIMEFRAMES, VERSION, WEB_DIR
+from .guard import Guard
+from .instruments import Instrument
+from .providers import PROVIDERS, binance_usdm
 
-app = FastAPI(title="StrixCharts")
+# ---------------------------------------------------------------- instruments (see instruments.py)
+_registry_ready = asyncio.Event()
+
+
+async def refresh_instruments() -> None:
+    """Ask every provider for its instruments. A provider that does not answer keeps its last known list."""
+    for pid, provider in PROVIDERS.items():
+        try:
+            items = await provider.list_instruments()
+        except Exception as e:  # offline, blocked, ...
+            instruments.record_error(pid, f"{type(e).__name__}: {e}")
+            continue
+        if items:
+            await asyncio.to_thread(instruments.replace_provider, pid, items)
+    _registry_ready.set()
+    await live.hub.start_recording()  # (needs the instrument list)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    moved = await asyncio.to_thread(paths.migrate_legacy, binance_usdm.ID)
+    if moved:
+        print(f"  Moved {len(moved)} data folders under data/{binance_usdm.ID}/ (all data so far is Binance USD-M).")
+    task = asyncio.create_task(refresh_instruments())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="StrixCharts", lifespan=lifespan)
+app.add_middleware(Guard)  # localhost only, same-site pages only, the desktop app's token (see guard.py)
+
+
+def _inst(symbol: str) -> Instrument:
+    """The instrument a request names: its key, or a bare symbol only one provider has (older links)."""
+    inst = instruments.resolve(symbol)
+    if inst is None:
+        raise HTTPException(400, f"Unknown symbol {symbol}")
+    return inst
 
 # ---------------------------------------------------------------- jobs
 # A "prepare" job downloads + converts every missing day in a range, reporting progress.
@@ -30,15 +71,16 @@ class PrepareRequest(BaseModel):
     end: date
 
 
-def _validate(symbol: str, start: date, end: date) -> None:
-    if symbol not in SYMBOLS:
-        raise HTTPException(400, f"Unknown symbol {symbol}")
+def _validate(symbol: str, start: date, end: date) -> str:
+    """Checks a history request; returns the instrument key."""
+    key = _inst(symbol).key
     if end < start:
         raise HTTPException(400, "End date is before start date")
     if (end - start).days + 1 > MAX_DAYS:
         raise HTTPException(400, f"Please choose at most {MAX_DAYS} days")
     if end >= datetime.now(timezone.utc).date():
         raise HTTPException(400, "Archives only exist for completed days (up to yesterday, UTC)")
+    return key
 
 
 def _run_job(job_id: str, symbol: str, days: list[date]) -> None:
@@ -60,16 +102,16 @@ def _run_job(job_id: str, symbol: str, days: list[date]) -> None:
 
 @app.post("/api/prepare")
 def prepare(req: PrepareRequest):
-    _validate(req.symbol, req.start, req.end)
+    key = _validate(req.symbol, req.start, req.end)
     days = archive.day_range(req.start, req.end)
     job_id = uuid.uuid4().hex[:12]
-    missing = [d for d in days if not archive.is_cached(req.symbol, d.isoformat())]
+    missing = [d for d in days if not archive.is_cached(key, d.isoformat())]
     _jobs[job_id] = {"id": job_id, "state": "running", "message": "Starting...",
                      "days": len(days), "day_index": 0, "day_progress": None}
     if not missing:
         _jobs[job_id].update(state="done", message="Ready (cached)", day_index=len(days))
     else:
-        threading.Thread(target=_run_job, args=(job_id, req.symbol, missing), daemon=True).start()
+        threading.Thread(target=_run_job, args=(job_id, key, missing), daemon=True).start()
         _jobs[job_id]["days"] = len(missing)
     return _jobs[job_id]
 
@@ -83,13 +125,30 @@ def job_status(job_id: str):
 
 # ---------------------------------------------------------------- data
 @app.get("/api/symbols")
-def symbols():
-    return {"symbols": SYMBOLS, "timeframes": list(TIMEFRAMES), "version": VERSION}
+async def symbols():
+    """Every instrument of every provider, keyed by instrument key, plus the one a new chart opens with."""
+    state = instruments.refresh_state()
+    if not _registry_ready.is_set() and any(not state.get(p, {}).get("refreshed_at") for p in PROVIDERS):
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(_registry_ready.wait(), 45)  # a provider never listed yet is being asked
+        state = instruments.refresh_state()
+    items = instruments.all_instruments()
+    if not items:
+        why = "; ".join(f"{p}: {st['error']}" for p, st in state.items() if st.get("error")) or "no answer"
+        raise HTTPException(503, f"Could not load the instrument list from any provider ({why}). "
+                                 "Check the internet connection and reload.")
+    return {
+        "symbols": {i.key: i.public() for i in items},
+        "default": instruments.default_key(),
+        "providers": {pid: {"venue": p.VENUE, "short": p.SHORT, "live_host": p.LIVE_HOST, "archive_host": p.ARCHIVE_HOST,
+                            **state.get(pid, {})} for pid, p in PROVIDERS.items()},
+        "timeframes": list(TIMEFRAMES), "version": VERSION,
+    }
 
 
 @app.get("/api/candles")
 def get_candles(symbol: str, start: date, end: date, tf: str = "1m", cvd: str = "none"):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     if tf not in TIMEFRAMES:
         raise HTTPException(400, f"Unknown timeframe {tf}")
     if cvd not in ("none", "day"):
@@ -102,10 +161,10 @@ def get_candles(symbol: str, start: date, end: date, tf: str = "1m", cvd: str = 
 
 @app.get("/api/footprint")
 def get_footprint(symbol: str, start: date, end: date, tf: str, row: float, t_from: int, t_to: int):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     if tf not in TIMEFRAMES:
         raise HTTPException(400, f"Unknown timeframe {tf}")
-    tick = SYMBOLS[symbol]["tick"]
+    tick = _inst(symbol).tick
     if row < tick * 0.999 or abs(row / tick - round(row / tick)) > 1e-6:
         raise HTTPException(400, f"Row size must be a multiple of the tick size {tick}")
     try:
@@ -118,7 +177,7 @@ def get_footprint(symbol: str, start: date, end: date, tf: str, row: float, t_fr
 
 @app.get("/api/bigtrades")
 def get_big_trades(symbol: str, start: date, end: date):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     try:
         return JSONResponse(bars.big_trades(symbol, start, end))
     except FileNotFoundError as e:
@@ -127,7 +186,7 @@ def get_big_trades(symbol: str, start: date, end: date):
 
 @app.get("/api/vwap")
 def get_vwap(symbol: str, start: date, end: date, tf: str, mode: str = "session", window: int = 3600):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     if tf not in TIMEFRAMES:
         raise HTTPException(400, f"Unknown timeframe {tf}")
     if mode not in ("session", "rolling"):
@@ -144,8 +203,8 @@ def get_vwap(symbol: str, start: date, end: date, tf: str, mode: str = "session"
 def get_profiles(symbol: str, start: date, end: date, row: float, ranges: str,
                  p_from: float | None = None, p_to: float | None = None):
     """ranges: comma-separated "from-to" pairs in UTC seconds, e.g. 1760054400-1760140800,1760140800-1760227200"""
-    _validate(symbol, start, end)
-    tick = SYMBOLS[symbol]["tick"]
+    symbol = _validate(symbol, start, end)
+    tick = _inst(symbol).tick
     if row < tick * 0.999 or abs(row / tick - round(row / tick)) > 1e-6:
         raise HTTPException(400, f"Row size must be a multiple of the tick size {tick}")
     try:
@@ -165,7 +224,7 @@ def get_profiles(symbol: str, start: date, end: date, row: float, ranges: str,
 # ---------------------------------------------------------------- replay feed (binary, see store.feed_chunk)
 @app.get("/api/feed_info")
 def feed_info(symbol: str, start: date, end: date):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     try:
         dp, dq = store.range_decimals(symbol, [d.isoformat() for d in archive.day_range(start, end)])
     except FileNotFoundError as e:
@@ -175,7 +234,7 @@ def feed_info(symbol: str, start: date, end: date):
 
 @app.get("/api/feed")
 def feed(symbol: str, start: date, end: date, dp: int, dq: int, t_from: int, t_to: int):
-    _validate(symbol, start, end)
+    symbol = _validate(symbol, start, end)
     if not (0 < t_to - t_from <= 86400 and t_from // 86400 == (t_to - 1) // 86400 and 0 <= dp <= 8 and 0 <= dq <= 8):
         raise HTTPException(400, "a feed chunk must lie within one UTC day")
     days = [d.isoformat() for d in archive.day_range(start, end)]
@@ -189,7 +248,7 @@ def feed(symbol: str, start: date, end: date, dp: int, dq: int, t_from: int, t_t
 
 @app.get("/api/vwap_seconds")
 def vwap_seconds(symbol: str, day: date, ref: float):
-    _validate(symbol, day, day)
+    symbol = _validate(symbol, day, day)
     try:
         return Response(store.vwap_seconds_bytes(symbol, day.isoformat(), ref), media_type="application/octet-stream")
     except FileNotFoundError as e:
@@ -203,13 +262,12 @@ class FillRequest(BaseModel):
 
 
 async def _service(symbol: str) -> "live.LiveService":
-    if symbol not in SYMBOLS:
-        raise HTTPException(400, f"Unknown symbol {symbol}")
+    inst = _inst(symbol)
     try:
-        s = await live.hub.get(symbol)
+        s = await live.hub.get(inst)
         s.last_client = time.monotonic()  # (a replay of today uses it without a live socket: keep it running)
     except asyncio.TimeoutError:
-        raise HTTPException(504, "Binance did not answer in time. Check the internet connection and try again.")
+        raise HTTPException(504, f"{inst.venue} did not answer in time. Check the internet connection and try again.")
     if s.error:
         raise HTTPException(451 if "location" in s.error else 502, s.error)
     return s
@@ -238,14 +296,14 @@ async def live_plan(symbol: str, back: int):
     archived_days = [d["day"] for d in days if d["archived"]]
     if base is not None and any(d["day"] > live.iso_day(base) for d in days if d["archived"]):
         base = today  # (an archive newer than a missing one: should not happen; keep it simple)
-    adp, adq = store.range_decimals(symbol, archived_days) if archived_days else (0, 0)
+    adp, adq = store.range_decimals(s.key, archived_days) if archived_days else (0, 0)
     upto, last_id = s.snapshot()
     covered = []
     for d in days:
         if not d["archived"]:
             covered += s.covered(d["day"])
     return {
-        "symbol": symbol, "now": now, "today": today, "start": live.iso_day(t_start), "base": base, "days": days,
+        "symbol": s.key, "now": now, "today": today, "start": live.iso_day(t_start), "base": base, "days": days,
         "dp": max(adp, s.dp), "dq": max(adq, s.dq), "upto": upto, "last_id": last_id,
         "covered": [[a, b] for a, b in covered if a < upto], "status": s.status(),
         "strengths": bars.BUBBLE_STRENGTHS, "floor_pct": store.BIG_ORDER_TOP_PCT,
@@ -275,14 +333,7 @@ async def live_minutes(symbol: str, dp: int, dq: int, t_from: int, t_to: int):
     s = await _service(symbol)
     if t_to <= t_from or t_to - t_from > 31 * 86400:
         raise HTTPException(400, "bad range")
-    rows = await s.api.minutes(t_from * 1000, t_to * 1000)
-    u = live.units
-    return {
-        "dp": dp, "dq": dq,
-        "t": [r[0] // 1000 for r in rows], "o": [u(r[1], dp) for r in rows], "h": [u(r[2], dp) for r in rows],
-        "l": [u(r[3], dp) for r in rows], "c": [u(r[4], dp) for r in rows], "v": [u(r[5], dq) for r in rows],
-        "bv": [u(r[9], dq) for r in rows], "qv": [float(r[7]) for r in rows], "n": [r[8] for r in rows],
-    }
+    return normalized.candles_payload(await s.api.candles(t_from * 1000, t_to * 1000), dp, dq)
 
 
 class ReplayRequest(BaseModel):
@@ -307,21 +358,21 @@ async def live_replay(req: ReplayRequest):
     for d0 in range(t_start, t_end + live.DAY, live.DAY):
         day = live.iso_day(d0)
         kind = "stored" if s.is_archived(day) else "live"
-        if kind == "live" and d0 < today and await live.archive_out(req.symbol, day):
+        if kind == "live" and d0 < today and await s.api.archive_out(day):
             kind = "archive"  # out already: downloaded first, like any history day
         days.append({"day": day, "t": d0, "kind": kind})
     first_live = next((d["t"] for d in days if d["kind"] == "live"), None)
     if first_live is not None:
         if any(d["kind"] != "live" for d in days if d["t"] > first_live):
             raise HTTPException(409, "Days without an archive can only be at the end of the range")
-        if first_live < today - (live.LIVE_TRADES_DAYS - 1) * live.DAY:
+        if s.api.backfill and first_live < today - (live.LIVE_TRADES_DAYS - 1) * live.DAY:
             raise HTTPException(409, f"{live.iso_day(first_live)} has no archive yet, and Binance only hands out "
                                      "single trades for the last 2 days")
         s.need_from = first_live if s.need_from is None else min(s.need_from, first_live)
     upto, _ = s.snapshot()
     missing = s.gaps(first_live, upto) if first_live is not None else []
     stored = [d["day"] for d in days if d["kind"] == "stored"]
-    adp, adq = store.range_decimals(req.symbol, stored) if stored else (0, 0)
+    adp, adq = store.range_decimals(s.key, stored) if stored else (0, 0)
     return {
         "days": days, "live_from": first_live, "upto": upto,
         "dp": max(adp, s.dp), "dq": max(adq, s.dq),
@@ -355,6 +406,28 @@ async def live_fill(req: FillRequest):
     s = await _service(req.symbol)
     s.fill_hours = None if req.hours is None else max(0.0, min(48.0, req.hours))
     return s.status()
+
+
+class RecordRequest(BaseModel):
+    symbol: str
+    on: bool
+
+
+@app.get("/api/recording")
+def get_recording():
+    """Instruments the app keeps recording while it runs (key -> since, epoch ms)."""
+    return instruments.recording()
+
+
+@app.post("/api/recording")
+async def set_recording(req: RecordRequest):
+    """Record an instrument's trades (and so its footprint, big trades and CVD history) for as long as the app runs,
+    with or without a chart open. Needed for providers that hand out no past trades (Hyperliquid)."""
+    inst = _inst(req.symbol)
+    instruments.set_recording(inst.key, req.on)
+    if req.on:
+        await live.hub.start_recording()
+    return instruments.recording()
 
 
 @app.websocket("/api/live/ws")
@@ -422,8 +495,10 @@ async def after_range(symbol: str, end: date):
     """Low/high of the market from the day after `end` until now, from Binance's candles (1m up to 3 days back, then
     1h, then 1d): whether a POC of the loaded range was traded again later, today included."""
     global _after_api
-    if symbol not in SYMBOLS:
-        raise HTTPException(400, f"Unknown symbol {symbol}")
+    inst = _inst(symbol)
+    if inst.provider != binance_usdm.ID:
+        return {"interval": None, "t": [], "lo": [], "hi": [], "error": f"No candles after the range for {inst.key}"}
+    symbol = inst.symbol
     hit = _after_cache.get((symbol, end.isoformat()))
     if hit and time.monotonic() - hit[0] < 30:
         return hit[1]
@@ -472,32 +547,26 @@ async def book_state(symbol: str, depth: int = 20):
             **b.status()}
 
 
-DRAWINGS_DIR = DATA_DIR / "drawings"
-
-
 @app.get("/api/drawings")
 def get_drawings(symbol: str):
     """The symbol's drawings (trend lines, levels, rectangles, notes), as the chart saved them."""
-    if symbol not in SYMBOLS:
-        raise HTTPException(400, f"Unknown symbol {symbol}")
-    f = DRAWINGS_DIR / f"{symbol}.json"
+    f = paths.drawings_file(_inst(symbol).key)
     return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
 
 
 @app.put("/api/drawings")
 async def put_drawings(symbol: str, request: Request):
-    if symbol not in SYMBOLS:
-        raise HTTPException(400, f"Unknown symbol {symbol}")
+    f = paths.drawings_file(_inst(symbol).key)
     body = await request.body()
     if len(body) > 2_000_000:
         raise HTTPException(413, "Too many drawings")
     items = json.loads(body)
     if not isinstance(items, list):
         raise HTTPException(400, "Expected a list of drawings")
-    DRAWINGS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DRAWINGS_DIR / f"{symbol}.json.part"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".part")
     tmp.write_text(json.dumps(items), encoding="utf-8")
-    tmp.replace(DRAWINGS_DIR / f"{symbol}.json")
+    tmp.replace(f)
     return {"saved": len(items)}
 
 
@@ -512,7 +581,10 @@ class ClientError(BaseModel):
 def client_error(e: ClientError):
     """The page reports what failed in it: kept in data/client_errors.log for finding the cause later."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_DIR / "client_errors.log", "a", encoding="utf-8") as f:
+    log = DATA_DIR / "client_errors.log"
+    if log.exists() and log.stat().st_size > 1_000_000:  # keep it small: the newest megabyte and one older file
+        log.replace(log.with_suffix(".log.1"))
+    with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "version": VERSION,
                             **e.model_dump()}) + "\n")
     return {"ok": True}

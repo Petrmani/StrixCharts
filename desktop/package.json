@@ -1,0 +1,43 @@
+{
+  "name": "strixcharts-desktop",
+  "productName": "StrixCharts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "StrixCharts as a desktop app: the local server (frozen Python) in its own window",
+  "author": "StrixCharts",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "app.strixcharts.desktop",
+    "productName": "StrixCharts",
+    "artifactName": "StrixCharts-Setup-${version}.${ext}",
+    "files": ["main.js", "package.json"],
+    "extraResources": [{ "from": "../dist/strixcharts-server", "to": "server" }],
+    "directories": { "output": "../dist/desktop" },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
+    "win": { "target": "nsis" },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

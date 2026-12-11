@@ -17,3 +17,9 @@ frontend/.vite/
 *.log
 .DS_Store
 Thumbs.db
+
+# Desktop build (scripts/build-windows.ps1)
+dist/
+build/
+desktop/node_modules/
+.venv-build/
