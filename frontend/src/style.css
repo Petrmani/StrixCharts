@@ -385,3 +385,42 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .welcome-tag { color: var(--text); margin-bottom: 6px; }
 .welcome-card .yt-link { color: var(--on); text-decoration: none; font-weight: 600; }
 .welcome-card .yt-link:hover { text-decoration: underline; }
+
+/* a value the source does not give: never shown as a number */
+.legend b.na { color: #6e7681; font-weight: 400; }
+
+/* recording a market without past trades (Hyperliquid) */
+#lv-record.active { color: #ef5350; border-color: rgba(239, 83, 80, 0.6); }
+
+/* ---------- symbol picker ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; padding: 0; }
+.sym-picker { position: relative; }
+.sym-btn { display: flex; align-items: center; gap: 7px; min-width: 190px; padding: 4px 8px; }
+.sym-cur { font-weight: 600; }
+.sym-caret { margin-left: auto; color: var(--muted); font-size: 11px; }
+.sym-pop { width: 470px; gap: 8px; }
+.sym-search { width: 100%; font-size: 14px; padding: 7px 10px; }
+.sym-filters { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sym-list { max-height: 360px; overflow-y: auto; margin: 0 -4px; }
+.sym-row { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+.sym-row.active { background: #1c2430; }
+.sym-row.current .sym-name { color: var(--accent); }
+.sym-name { font-weight: 600; color: var(--text); }
+.sym-vol { margin-left: auto; color: var(--muted); font: 11px var(--mono); }
+.sym-more { color: var(--muted); font-size: 11px; padding: 6px 8px; }
+.sym-foot { border-top: 1px solid var(--border); padding-top: 6px; }
+
+/* exchange badge (picker, button, chart legend) and tags */
+.xbadge { display: inline-block; font: 600 10px/1.5 var(--font); letter-spacing: .3px; padding: 0 5px; border-radius: 4px;
+  border: 1px solid; white-space: nowrap; pointer-events: auto; }
+.xb-binance-usdm { color: #f0b90b; border-color: rgba(240, 185, 11, .45); background: rgba(240, 185, 11, .08); }
+.xb-hyperliquid { color: #50d2c1; border-color: rgba(80, 210, 193, .45); background: rgba(80, 210, 193, .08); }
+.ptag, .rtag { font: 10px/1.5 var(--font); padding: 0 5px; border-radius: 4px; }
+.ptag { color: #e3b341; background: rgba(227, 179, 65, .12); }
+.rtag { color: var(--muted); background: var(--panel-2); }
+.legend .xbadge { margin: 0 2px 0 -2px; }
+
+/* ---------- proxy note (TradFi and HIP-3 perpetuals): always shown while one is on the chart ---------- */
+.proxy-note { padding: 5px 14px; font-size: 12px; color: #d9c48a; background: rgba(227, 179, 65, .07);
+  border-bottom: 1px solid rgba(227, 179, 65, .25); border-left: 3px solid #e3b341; }
+.proxy-note b { color: #e3b341; margin-right: 6px; }

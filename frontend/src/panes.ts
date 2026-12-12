@@ -4,11 +4,12 @@
  */
 import {
   CandlestickSeries, HistogramSeries,
-  type CandlestickData, type HistogramData, type IChartApi, type ISeriesApi, type UTCTimestamp,
+  type CandlestickData, type HistogramData, type IChartApi, type ISeriesApi, type UTCTimestamp, type WhitespaceData,
   type AutoscaleInfo,
 } from "lightweight-charts";
 import { ui, withRoom } from "./ui";
 import type { Candles } from "./api";
+import { UNAVAILABLE } from "./engine";
 
 export type PaneId = "vol" | "delta" | "cvd";
 export const PANE_IDS: PaneId[] = ["vol", "delta", "cvd"];
@@ -19,7 +20,12 @@ const C = {
   sell: "rgba(239, 83, 80, 0.85)",
   up: "#26a69a",
   down: "#ef5350",
+  total: "rgba(140, 150, 170, 0.55)", // volume without a buy/sell split
 };
+
+/** Candle i has no buy/sell split: its buy, sell, delta and CVD are drawn as gaps, never as numbers. */
+const noSplit = (c: Candles, i: number) => !!c.nosplit?.[i];
+const na = (what: string) => `<span title="${UNAVAILABLE.split}">${what} <b class="na">n/a</b></span>`;
 
 export const fmtVol = (v: number) => {
   const a = Math.abs(v);
@@ -95,26 +101,20 @@ export class IndicatorPanes {
     for (const p of this.active) {
       if (p.id === "vol") {
         const total: HistogramData<UTCTimestamp>[] = new Array(n);
-        const buy: HistogramData<UTCTimestamp>[] = new Array(n);
+        const buy: (HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = new Array(n);
         for (let i = 0; i < n; i++) {
-          const time = c.t[i] as UTCTimestamp;
-          total[i] = { time, value: c.v[i] };
-          buy[i] = { time, value: c.bv[i] };
+          total[i] = this.volPoint(c, i);
+          buy[i] = this.buyPoint(c, i);
         }
         p.series[0].setData(total);
         p.series[1].setData(buy);
       } else if (p.id === "delta") {
-        const d: HistogramData<UTCTimestamp>[] = new Array(n);
-        for (let i = 0; i < n; i++) {
-          const value = c.bv[i] - c.sv[i];
-          d[i] = { time: c.t[i] as UTCTimestamp, value, color: value >= 0 ? C.buy : C.sell };
-        }
+        const d: (HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = new Array(n);
+        for (let i = 0; i < n; i++) d[i] = this.deltaPoint(c, i);
         p.series[0].setData(d);
       } else {
-        const d: CandlestickData<UTCTimestamp>[] = new Array(n);
-        for (let i = 0; i < n; i++) {
-          d[i] = { time: c.t[i] as UTCTimestamp, open: c.cvd_o[i], high: c.cvd_h[i], low: c.cvd_l[i], close: c.cvd_c[i] };
-        }
+        const d: (CandlestickData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = new Array(n);
+        for (let i = 0; i < n; i++) d[i] = this.cvdPoint(c, i);
         p.series[0].setData(d);
       }
     }
@@ -127,15 +127,13 @@ export class IndicatorPanes {
     if (!c) return;
     for (const p of this.active) {
       for (let i = i0; i < c.t.length; i++) {
-        const time = c.t[i] as UTCTimestamp;
         if (p.id === "vol") {
-          p.series[0].update({ time, value: c.v[i] });
-          p.series[1].update({ time, value: c.bv[i] });
+          p.series[0].update(this.volPoint(c, i));
+          p.series[1].update(this.buyPoint(c, i));
         } else if (p.id === "delta") {
-          const value = c.bv[i] - c.sv[i];
-          p.series[0].update({ time, value, color: value >= 0 ? C.buy : C.sell });
+          p.series[0].update(this.deltaPoint(c, i));
         } else {
-          p.series[0].update({ time, open: c.cvd_o[i], high: c.cvd_h[i], low: c.cvd_l[i], close: c.cvd_c[i] });
+          p.series[0].update(this.cvdPoint(c, i));
         }
       }
     }
@@ -147,7 +145,11 @@ export class IndicatorPanes {
     for (const p of this.active) {
       if (!c || i < 0 || i >= c.t.length) { p.label.innerHTML = ""; continue; }
       const name = `<span class="pane-name">${PANE_NAMES[p.id]}</span>`;
-      if (p.id === "vol") {
+      if (p.id !== "vol" && noSplit(c, i)) {
+        p.label.innerHTML = `${name}${na(p.id === "delta" ? "Delta" : "CVD")}`;
+      } else if (p.id === "vol" && noSplit(c, i)) {
+        p.label.innerHTML = `${name}<span>Total <b>${fmtVol(c.v[i])}</b></span>${na("Buy")}${na("Sell")}`;
+      } else if (p.id === "vol") {
         const buyPct = c.v[i] > 0 ? Math.round((c.bv[i] / c.v[i]) * 100) : 0;
         p.label.innerHTML = `${name}<span>Total <b>${fmtVol(c.v[i])}</b></span>` +
           `<span>Buy <b class="up">${fmtVol(c.bv[i])}</b></span>` +
@@ -164,6 +166,29 @@ export class IndicatorPanes {
           `<span>C <b class="${cls}">${fmtVol(c.cvd_c[i])}</b></span>`;
       }
     }
+  }
+
+  // -------------------------------------------------------------- points (a gap where a value is not available)
+  private volPoint(c: Candles, i: number): HistogramData<UTCTimestamp> {
+    const time = c.t[i] as UTCTimestamp;
+    return noSplit(c, i) ? { time, value: c.v[i], color: C.total } : { time, value: c.v[i], color: C.sell };
+  }
+
+  private buyPoint(c: Candles, i: number): HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp> {
+    const time = c.t[i] as UTCTimestamp;
+    return noSplit(c, i) ? { time } : { time, value: c.bv[i] };
+  }
+
+  private deltaPoint(c: Candles, i: number): HistogramData<UTCTimestamp> | WhitespaceData<UTCTimestamp> {
+    const time = c.t[i] as UTCTimestamp;
+    if (noSplit(c, i)) return { time };
+    const value = c.bv[i] - c.sv[i];
+    return { time, value, color: value >= 0 ? C.buy : C.sell };
+  }
+
+  private cvdPoint(c: Candles, i: number): CandlestickData<UTCTimestamp> | WhitespaceData<UTCTimestamp> {
+    const time = c.t[i] as UTCTimestamp;
+    return noSplit(c, i) ? { time } : { time, open: c.cvd_o[i], high: c.cvd_h[i], low: c.cvd_l[i], close: c.cvd_c[i] };
   }
 
   /** Put each label in the top-left corner of its pane. */

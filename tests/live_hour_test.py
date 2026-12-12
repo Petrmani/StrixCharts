@@ -8,10 +8,13 @@ from datetime import datetime, timezone
 import polars as pl
 
 from server import archive, live, store
+from server.providers import binance_usdm
 
 
 async def main(symbol: str, day: str, hour: int):
-    archive.ensure_day(symbol, day, lambda m, f: None)
+    key = symbol if ":" in symbol else f"{binance_usdm.ID}:{symbol}"  # (a bare symbol means Binance USD-M)
+    symbol = key.split(":", 1)[1]
+    archive.ensure_day(key, day, lambda m, f: None)
     api = live.Binance()
     api.symbol = symbol
     await api.sync_clock()
@@ -27,8 +30,8 @@ async def main(symbol: str, day: str, hour: int):
     trades = live.to_trades(rows, dp, dq)
     _, sec, grid, orders = store.trade_parts(live.trade_frame(trades.frame(dp, dq), dp, dq), dp, dq)
 
-    path = store.day_dir(symbol, day)
-    m = store.read_meta(symbol, day)
+    path = store.day_dir(key, day)
+    m = store.read_meta(key, day)
     ps, qs = 10 ** (dp - m["price_decimals"]), 10 ** (dq - m["qty_decimals"])
     a_sec = pl.read_parquet(path / "seconds.parquet").filter(pl.col("ts").is_between(t0 // 1000, (t0 + live.HOUR) // 1000 - 1))
     a_grid = pl.read_parquet(path / "grid.parquet").filter(pl.col("ts").is_between(t0 // 1000, (t0 + live.HOUR) // 1000 - 1))

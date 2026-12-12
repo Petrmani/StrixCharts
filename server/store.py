@@ -1,6 +1,6 @@
 """Compact per-day storage built from the raw trades.
 
-data/days/<SYMBOL>/<YYYY-MM-DD>/
+data/<provider>/days/<symbol>/<YYYY-MM-DD>/   (functions take the instrument key, see paths.py)
     seconds.parquet  one row per second that had trades
         ts       Int64   second (UTC epoch seconds)
         o h l c  Int64   price, as integer units (price * 10**price_decimals)
@@ -30,7 +30,8 @@ from pathlib import Path
 
 import polars as pl
 
-from .config import BIG_ORDER_TOP_PCT, DAYS_DIR
+from . import paths
+from .config import BIG_ORDER_TOP_PCT
 
 FORMAT_VERSION = 3
 
@@ -39,8 +40,8 @@ class StoreError(Exception):
     pass
 
 
-def day_dir(symbol: str, day: str) -> Path:
-    return DAYS_DIR / symbol / day
+def day_dir(key: str, day: str) -> Path:
+    return paths.days_dir(key) / day
 
 
 def is_complete(symbol: str, day: str) -> bool:

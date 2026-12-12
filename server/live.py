@@ -1,4 +1,13 @@
-"""Live mode. The local server is the hub between Binance and the browser.
+"""Live mode. The local server is the hub between a provider (Binance, Hyperliquid) and the browser.
+
+The provider's live client (providers/*.py, `live_api`) offers: name, backfill, has_archive, open(symbol) -> decimals,
+ws_url(), subscriptions(), parse(message) -> trade rows {a, T, p, q, m, E}, candles(t0, t1), archive_out(day), now(),
+offset, sync_clock(), used_now(), budget, limit, paused_for(), pauses, blocked, blocked_text(code), make_book(svc),
+close(). With `backfill` (Binance) every trade has a running id and holes are fetched; without it (Hyperliquid) the
+trades are numbered here, a run starts on the next whole minute, and a disconnect ends the run: the hole stays
+uncovered (the chart shows it as 1-minute candles) and browsers are told to reload.
+
+Binance:
 
 - One LiveService per symbol, started when a browser asks and stopped 10 minutes after the last one leaves.
 - Trades stream in from Binance's websocket (aggregated trades, each with a running id).
@@ -16,27 +25,25 @@ import asyncio
 import json
 import math
 import shutil
-import ssl
 import statistics
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 
 import httpx
 import polars as pl
-import truststore
 import websockets
 
-from . import archive, store
-from .book import DepthBook
-from .config import (
-    ARCHIVE_BASE, BINANCE_REST, BINANCE_WS, LIVE_ARCHIVE_CHECK_S, LIVE_CLOCK_SYNC_S, LIVE_DIR,
-    LIVE_FILL_SHARE, LIVE_TRADES_DAYS, LIVE_WEIGHT_SHARE,
-)
+from . import archive, paths, store
+from .config import LIVE_ARCHIVE_CHECK_S, LIVE_CLOCK_SYNC_S, LIVE_TRADES_DAYS
+from . import instruments
+from .instruments import Instrument
+from .normalized import check_trades, units
+from .providers import PROVIDERS
+from .providers.binance_usdm import Binance, Blocked, Partial, archive_out  # noqa: F401  (tests use live.Binance)
 
 MIN, HOUR, DAY = 60_000, 3_600_000, 86_400_000
 IDLE_STOP_S = 600          # stop a symbol's stream this long after the last browser left
@@ -52,202 +59,6 @@ def iso_day(t: int) -> str:
 def day_start(t: int) -> int:
     return t // DAY * DAY
 
-
-class Partial(Exception):
-    """A fetch failed after some pages: `rows` holds what arrived (in id order), `cause` the failure."""
-
-    def __init__(self, rows: list[dict], cause: Exception):
-        super().__init__(str(cause))
-        self.rows, self.cause = rows, cause
-
-
-class Blocked(Exception):
-    """Binance refuses access from this location (HTTP 451) or has banned the IP for a while (418)."""
-
-
-BLOCKED_TEXT = ("Binance does not allow access to its futures market data from your location "
-                "(it answered \"{code}\"). Live mode needs a connection Binance accepts; history and replay still work.")
-
-
-async def archive_out(symbol: str, day: str) -> bool:
-    """Is the archive of this day on data.binance.vision yet?"""
-    try:
-        async with httpx.AsyncClient(verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), timeout=20) as c:
-            r = await c.head(f"{ARCHIVE_BASE}/{symbol}/{symbol}-aggTrades-{day}.zip.CHECKSUM")
-        return r.status_code == 200
-    except httpx.HTTPError:
-        return False
-
-
-# ------------------------------------------------------------------ Binance REST
-class Limiter:
-    """Binance's request weight limit, shared by every symbol: Binance counts per clock minute for the whole internet
-    connection (other programs on it too) and sends its count with every answer (x-mbx-used-weight-1m).
-
-    A request is sent only if that count plus its weight stays within its share of the limit: 95% for what the chart
-    is waiting for (starting a symbol, the clock, 1-minute candles, missed trades), 90% for background filling, so
-    those never queue behind filling. Nobody waits for the next minute while holding the lock. "Too many requests"
-    (429) stops every request for as long as Binance asks.
-    """
-
-    def __init__(self):
-        self.limit = 2400                # weight per minute, updated from exchangeInfo
-        self.lock = asyncio.Lock()       # one request at a time: Binance's count in each answer is then up to date
-        self.used = 0                    # Binance's count of weight used in minute `used_minute` (all programs)
-        self.used_minute = -1
-        self.pause_until = 0.0           # monotonic time: no requests before (Binance said 429)
-        self.pauses = 0
-
-    def used_now(self, now_ms: int) -> int:
-        return self.used if now_ms // 60_000 == self.used_minute else 0
-
-    def paused_for(self) -> float:
-        return max(0.0, self.pause_until - time.monotonic())
-
-    def wait_for(self, weight: int, share: float, now_ms: int) -> float:
-        """Seconds to wait before a request of this weight may go (0 = now)."""
-        if self.paused_for() > 0:
-            return self.paused_for()
-        if self.used_now(now_ms) + weight > int(self.limit * share):
-            return max(0.05, 60 - (now_ms / 1000) % 60 + 0.25)  # Binance's next minute
-        return 0.0
-
-
-LIMITER = Limiter()
-
-
-class Binance:
-    """REST access within Binance's request weight limit (see Limiter), plus Binance's clock."""
-
-    def __init__(self):
-        self.client = httpx.AsyncClient(
-            base_url=BINANCE_REST, timeout=httpx.Timeout(20.0),
-            verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), headers={"User-Agent": "orderflow-app"})
-        self.offset = 0.0                # Binance clock minus this computer's clock (ms)
-        self.blocked: str | None = None
-
-    @property
-    def limit(self) -> int:
-        return LIMITER.limit
-
-    @property
-    def budget(self) -> int:
-        return int(LIMITER.limit * LIVE_WEIGHT_SHARE)
-
-    @property
-    def pauses(self) -> int:
-        return LIMITER.pauses
-
-    def now(self) -> int:
-        return int(time.time() * 1000 + self.offset)
-
-    def used_now(self) -> int:
-        """Weight used this minute as far as known (Binance's count from the last answer, if it is this minute's)."""
-        return LIMITER.used_now(self.now())
-
-    def paused_for(self) -> float:
-        return LIMITER.paused_for()
-
-    async def get(self, path: str, params: dict, weight: int, background: bool = False):
-        lim, share = LIMITER, LIVE_FILL_SHARE if background else LIVE_WEIGHT_SHARE
-        while True:
-            if self.blocked:
-                raise Blocked(self.blocked)
-            wait = lim.wait_for(weight, share, self.now())
-            if wait > 0:
-                await asyncio.sleep(wait)
-                continue
-            async with lim.lock:
-                if lim.wait_for(weight, share, self.now()) > 0:
-                    continue  # someone else used it meanwhile: wait outside the lock
-                r = await self.client.get(path, params=params)
-                header = r.headers.get("x-mbx-used-weight-1m")
-                lim.used = int(header) if header else lim.used_now(self.now()) + weight
-                lim.used_minute = self.now() // 60_000
-                if r.status_code == 429:  # too many requests: nothing at all until Binance says
-                    lim.pauses += 1
-                    lim.pause_until = time.monotonic() + max(1, int(r.headers.get("retry-after", "60") or 60))
-                    continue
-            break
-        if r.status_code in (451, 403):
-            self.blocked = BLOCKED_TEXT.format(code=f"{r.status_code} {r.reason_phrase}")
-            raise Blocked(self.blocked)
-        if r.status_code == 418:
-            self.blocked = "Binance has blocked this connection for a while (too many requests). Live mode pauses."
-            raise Blocked(self.blocked)
-        r.raise_for_status()
-        return r.json()
-
-    async def sync_clock(self):
-        best = None
-        for _ in range(5):
-            a = time.time() * 1000
-            body = await self.get("/fapi/v1/time", {}, 1)
-            b = time.time() * 1000
-            if best is None or b - a < best[0]:
-                best = (b - a, body["serverTime"] - (a + b) / 2)
-        self.offset = best[1]
-
-    async def symbol_info(self, symbol: str) -> tuple[int, int]:
-        info = await self.get("/fapi/v1/exchangeInfo", {}, 1)
-        for x in info.get("rateLimits", []):
-            if x["rateLimitType"] == "REQUEST_WEIGHT" and x["interval"] == "MINUTE":
-                LIMITER.limit = int(x["limit"]) // int(x.get("intervalNum", 1))
-        for s in info["symbols"]:
-            if s["symbol"] == symbol:
-                f = {x["filterType"]: x for x in s["filters"]}
-                dec = lambda v: max(0, -Decimal(v).normalize().as_tuple().exponent)  # noqa: E731
-                return dec(f["PRICE_FILTER"]["tickSize"]), dec(f["LOT_SIZE"]["stepSize"])
-        raise ValueError(f"{symbol} is not traded on Binance USDT-M futures")
-
-    async def trades_between(self, t0: int, t1: int, stop_id: int | None = None, background: bool = False,
-                             progress=None) -> list[dict]:
-        """All aggregated trades with time in [t0, t1) (or, with stop_id, from t0 up to but not including that id).
-        `progress(t)` hears how far (trade time) it got after each page."""
-        rows = await self.get("/fapi/v1/aggTrades", {"symbol": self.symbol, "startTime": t0,
-                                                    "endTime": min(t1, t0 + HOUR) - 1, "limit": 1000}, 20, background)
-        out = []
-        while rows:
-            for x in rows:
-                if x["T"] >= t1 or (stop_id is not None and x["a"] >= stop_id):
-                    return out
-                out.append(x)
-            if len(rows) < 1000 and stop_id is None and t1 <= t0 + HOUR:
-                return out  # the whole window fitted in this page
-            if progress and out:
-                progress(out[-1]["T"])
-            try:
-                rows = await self.get("/fapi/v1/aggTrades", {"symbol": self.symbol, "fromId": out[-1]["a"] + 1, "limit": 1000}, 20, background)
-            except Blocked:
-                raise
-            except Exception as e:  # keep what arrived: the caller saves it and fetches only the rest
-                raise Partial(out, e) from e
-        return out
-
-    async def trades_ids(self, first: int, stop: int) -> list[dict]:
-        """Trades with id in [first, stop)."""
-        out: list[dict] = []
-        while first < stop:
-            rows = await self.get("/fapi/v1/aggTrades", {"symbol": self.symbol, "fromId": first, "limit": 1000}, 20)
-            if not rows:
-                break
-            for x in rows:
-                if x["a"] >= stop:
-                    return out
-                out.append(x)
-            first = out[-1]["a"] + 1
-        return out
-
-    async def minutes(self, t0: int, t1: int) -> list[list]:
-        out: list[list] = []
-        while t0 < t1:
-            rows = await self.get("/fapi/v1/klines", {"symbol": self.symbol, "interval": "1m", "startTime": t0,
-                                                      "endTime": t1 - 1, "limit": 1500}, 10)
-            if not rows:
-                break
-            out += [r for r in rows if r[0] < t1]
-            t0 = rows[-1][0] + MIN
-        return out
 
 
 # ------------------------------------------------------------------ trades in memory
@@ -271,11 +82,6 @@ class Trades:
                             schema={"id": pl.Int64, "ts": pl.Int64, "pu": pl.Int64, "qu": pl.Int64, "m": pl.Boolean})
 
 
-def units(v: str, d: int) -> int:
-    x = Decimal(v).scaleb(d)
-    if x != x.to_integral_value():
-        raise ValueError(f"{v} has more than {d} decimals")
-    return int(x)
 
 
 def to_trades(rows: list[dict], dp: int, dq: int) -> Trades:
@@ -287,19 +93,20 @@ def to_trades(rows: list[dict], dp: int, dq: int) -> Trades:
 
 def trade_frame(df: pl.DataFrame, dp: int, dq: int) -> pl.DataFrame:
     """Stored trades -> the columns store.trade_parts works on (exactly as an archive file would give them)."""
-    return df.sort("id").select(ts="ts", price=pl.col("pu") / 10**dp, qty=pl.col("qu") / 10**dq, buyer_maker="m")
+    return check_trades(df.sort("id").select(ts="ts", price=pl.col("pu") / 10**dp, qty=pl.col("qu") / 10**dq,
+                                             buyer_maker="m"), "live trades")
 
 
 # ------------------------------------------------------------------ saved trades of days without an archive
 class DayFiles:
-    """data/live/<SYMBOL>/<DAY>/: <HH>.parquet trades + runs.json = which stretches of time are complete.
+    """data/<provider>/live/<symbol>/<DAY>/: <HH>.parquet trades + runs.json = which stretches of time are complete.
 
     A run is a stretch [t0, t1) of which every trade is saved; first/last are its trade ids (None if no trades).
     Runs that touch are merged, after checking that the ids continue without a gap.
     """
 
-    def __init__(self, symbol: str, day: str, dp: int, dq: int):
-        self.dir = LIVE_DIR / symbol / day
+    def __init__(self, key: str, day: str, dp: int, dq: int):
+        self.dir = paths.live_dir(key) / day
         self.day0 = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
         self.dp, self.dq = dp, dq
         self.lock = threading.Lock()
@@ -309,8 +116,11 @@ class DayFiles:
             saved = json.loads(f.read_text())
             if saved.get("dp") == dp and saved.get("dq") == dq:
                 self.runs = saved["runs"]
-            else:  # saved in other units (Binance changed the tick size): never mix them, fetch again
-                shutil.rmtree(self.dir, ignore_errors=True)
+            else:  # saved in other units (the provider changed the tick or lot size): never mix them. Kept aside,
+                # not deleted: for a provider without history they are the only copy
+                aside = self.dir.with_name(f"{day}.units-{saved.get('dp')}-{saved.get('dq')}")
+                shutil.rmtree(aside, ignore_errors=True)
+                self.dir.rename(aside)
 
     def add(self, t: Trades, t0: int, t1: int):
         """Save trades covering exactly [t0, t1) (within this day)."""
@@ -381,10 +191,13 @@ def subtract(span: tuple[int, int], covered: list[tuple[int, int]]) -> list[tupl
 
 # ------------------------------------------------------------------ one symbol
 class LiveService:
-    def __init__(self, symbol: str):
-        self.symbol = symbol
-        self.api = Binance()
-        self.api.symbol = symbol
+    def __init__(self, inst: Instrument):
+        self.key = inst.key          # the instrument (data folders, browsers)
+        self.symbol = inst.symbol    # the provider's name for it (requests, streams)
+        self.api = PROVIDERS[inst.provider].live_api(inst.symbol)
+        self.next_id = 0             # without backfill: the number the next trade gets (consecutive within a run)
+        self.subscribed_at = 0       # when the trade stream was last subscribed (provider's clock, ms)
+        self.alive_at = 0            # without backfill: when the last answered ping was sent (provider's clock, ms)
         self.dp = self.dq = 0
         self.tasks: list[asyncio.Task] = []
         self.clients: set[asyncio.Queue] = set()
@@ -407,7 +220,7 @@ class LiveService:
         self.range_from = 0          # earliest day the browsers look at
         self.fill_hours: float | None = 4.0
         self.starting: asyncio.Task | None = None
-        self.book = DepthBook(self)  # followed only while a browser shows the ladder
+        self.book = self.api.make_book(self)  # followed only while a browser shows the ladder
         self.need_from: int | None = None
         self.fill_pos = 0                # how far (trade time) the hour being fetched has got
         self.fill_samples: deque[tuple[float, int]] = deque()  # (monotonic time, market time filled): for the speed
@@ -421,14 +234,13 @@ class LiveService:
     # ---------------------------------------------------------------- lifecycle
     async def start(self):
         try:
-            await self.api.sync_clock()
-            self.dp, self.dq = await self.api.symbol_info(self.symbol)
+            self.dp, self.dq = await self.api.open(self.symbol)
         except Blocked as e:
             self.error = str(e)
             self.ready.set()
             return
         except Exception as e:  # network trouble
-            self.error = f"Cannot reach Binance: {type(e).__name__}: {e}"
+            self.error = f"Cannot reach {self.api.name}: {type(e).__name__}: {e}"
             self.ready.set()
             return
         self.tasks = [asyncio.create_task(c) for c in (self.stream(), self.fill_loop(), self.housekeeping())]
@@ -442,29 +254,36 @@ class LiveService:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await asyncio.to_thread(self.save, True)
-        await self.api.client.aclose()
+        await self.api.close()
 
     def day_files(self, day: str) -> DayFiles:
         f = self.files.get(day)
         if f is None:
-            f = self.files[day] = DayFiles(self.symbol, day, self.dp, self.dq)
+            f = self.files[day] = DayFiles(self.key, day, self.dp, self.dq)
         return f
 
     def is_archived(self, day: str) -> bool:
-        return day in self.archived or store.is_complete(self.symbol, day)
+        return day in self.archived or store.is_complete(self.key, day)
 
     # ---------------------------------------------------------------- websocket
     async def stream(self):
-        url = f"{BINANCE_WS}/{self.symbol.lower()}@aggTrade"
+        url = self.api.ws_url()
         backoff = 1.0
         while True:
             pending: list[dict] = []
             try:
                 async with websockets.connect(url, open_timeout=15, ping_interval=20, ping_timeout=20, max_queue=None) as ws:
-                    first = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                    pending.append(first)
+                    for sub in self.api.subscriptions():
+                        await ws.send(sub)
+                    self.subscribed_at = self.api.now()  # (without backfill a run starts after this, see _new_run)
+                    rows: list[dict] = []
+                    while not rows:  # (acknowledgements and other messages come first on some providers)
+                        rows = self.api.parse(json.loads(await asyncio.wait_for(ws.recv(), 60)))
+                    first = rows[0]
+                    pending += rows
                     self._pending = pending
                     receiver = asyncio.create_task(self._receive(ws, pending))
+                    keeper = asyncio.create_task(self._keep_alive(ws)) if not self.api.backfill else None
                     try:
                         await self._join(first)          # head of a new run, or the hole after a disconnect
                         self.connected = True
@@ -473,40 +292,54 @@ class LiveService:
                         await receiver                   # returns when the connection ends
                     finally:
                         receiver.cancel()
+                        if keeper:
+                            keeper.cancel()
             except asyncio.CancelledError:
                 raise
             except websockets.InvalidStatus as e:
                 code = e.response.status_code
                 if code in (451, 403):
-                    self.error = self.api.blocked = BLOCKED_TEXT.format(code=f"{code}")
+                    self.error = self.api.blocked = self.api.blocked_text(f"{code}")
                     self.ready.set()
                     return
-                self.notice = f"Binance refused the connection ({code}); trying again"
+                self.notice = f"{self.api.name} refused the connection ({code}); trying again"
             except Blocked as e:
                 self.error = str(e)
                 self.ready.set()
                 return
             except Exception as e:
-                self.notice = f"Connection to Binance lost ({type(e).__name__}); reconnecting"
+                self.notice = f"Connection to {self.api.name} lost ({type(e).__name__}); reconnecting"
             if self.connected:
                 self.disconnects += 1
             self.connected = False
             await asyncio.sleep(backoff)
             backoff = min(30.0, backoff * 2)
 
+    async def _keep_alive(self, ws):
+        """Without backfill: a ping every 2 s. When its pong is back, every message sent before it has arrived, so the
+        time up to the ping is known even when nothing traded (see heard_to). A stalled connection stops this."""
+        while True:
+            sent = self.api.now()
+            pong = await ws.ping()
+            await asyncio.wait_for(pong, 10)
+            self.alive_at = sent
+            await asyncio.sleep(2)
+
     async def _receive(self, ws, pending: list[dict]):
         """Read messages; while a hole is being fetched they wait in `pending`, then they are taken in order."""
         async for msg in ws:
-            x = json.loads(msg)
-            if x.get("e") != "aggTrade":
+            rows = self.api.parse(json.loads(msg))
+            if not rows:
                 continue
-            self.delays.append(time.time() * 1000 + self.api.offset - x["E"])
+            self.delays.append(time.time() * 1000 + self.api.offset - rows[-1]["E"])
             if self._pending is not None:
-                self._pending.append(x)
+                self._pending += rows
             else:
-                self.take([x])
+                self.take(rows)
 
     async def _join(self, first: dict):
+        if not self.api.backfill:
+            return await self._new_run(first)
         with self.mem_lock:
             last = self.mem.a[-1] if len(self.mem) else None
         if last is None:
@@ -524,13 +357,39 @@ class LiveService:
         pending, self._pending = self._pending, None
         self.take(pending)
 
+    async def _new_run(self, first: dict):
+        """Without backfill: a run starts on the first whole minute after the connection (the minute in progress is
+        incomplete). If a run was going on, it ends where its saved trades end, and the browsers reload."""
+        with self.mem_lock:
+            had = bool(len(self.mem) or self.run_t0)
+        if had:
+            await asyncio.to_thread(self.save, True)
+            self.broadcast({"type": "restart", "message": (
+                f"The connection to {self.api.name} was lost for a while. {self.api.name} gives no past trades, so "
+                "that time shows as 1-minute candles: no footprint, big trades, delta or CVD there.")})
+        # the first whole minute after subscribing: earlier trades may be a partial "recent trades" snapshot
+        t0 = (max(self.subscribed_at, first["T"]) // MIN + 1) * MIN
+        with self.mem_lock:
+            self.mem = Trades()
+            self.sent_to, self.held_since = 0, 0.0
+            self.run_t0 = self.saved_to = t0
+            self.next_id = t0 * 1000  # (ids grow across runs and run on within one)
+        pending, self._pending = self._pending, None
+        self.take(pending)
+
     def take(self, rows: list[dict]):
-        """Append trades in id order (anything already there is skipped)."""
+        """Append trades in id order (anything already there is skipped). Rows without an id (no backfill) are
+        numbered here; those before the run's start are left out."""
         if not rows:
             return
         with self.mem_lock:
             last = self.mem.a[-1] if len(self.mem) else -1
             for x in rows:
+                if x["a"] is None:
+                    if x["T"] < self.run_t0:
+                        continue
+                    x = {**x, "a": self.next_id}
+                    self.next_id += 1
                 if x["a"] <= last:
                     continue
                 if last >= 0 and x["a"] != last + 1:
@@ -579,12 +438,24 @@ class LiveService:
                 return self.run_t0, None
             return self.mem.T[self.sent_to - 1] // 1000 * 1000, None
 
+    def heard_to(self) -> int:
+        """Without backfill, while connected: every trade up to the last answered ping (and 2 s ago) has arrived, so quiet time counts as known
+        (with backfill the last trade marks it, as before). 0 = nothing beyond the trades."""
+        if self.api.backfill or not self.connected or not self.run_t0:
+            return 0
+        t = min(self.api.now() - 2000, self.alive_at)  # (alive_at: the last ping whose pong came back)
+        return t if t > self.run_t0 else 0
+
     def snapshot(self) -> tuple[int, int | None]:
         """A whole second up to which a browser loads saved data; trades after `last_id` follow on its socket."""
         with self.mem_lock:
+            heard = self.heard_to() // 1000 * 1000
             if not self.sent_to:
-                return self.run_t0, None
-            upto = self.mem.T[self.sent_to - 1] // 1000 * 1000
+                if heard:
+                    return heard, None
+                # (a run waiting for its first whole minute starts in the future: load up to this minute)
+                return min(self.run_t0, self.api.now() // MIN * MIN), None
+            upto = max(self.mem.T[self.sent_to - 1] // 1000 * 1000, heard)
             k = self.sent_to
             while k > 0 and self.mem.T[k - 1] >= upto:
                 k -= 1
@@ -608,9 +479,11 @@ class LiveService:
     def save(self, all_of_it: bool = False):
         """Write finished minutes of the live run to disk; keep the last 15 minutes in memory too."""
         with self.mem_lock:
-            if not len(self.mem):
+            heard = self.heard_to()
+            if not len(self.mem) and not heard:
                 return
-            upto = self.mem.T[-1] // MIN * MIN  # whole minutes only, also when stopping: the chart joins stretches on minutes
+            # whole minutes only, also when stopping: the chart joins stretches on minutes
+            upto = max(self.mem.T[-1] if len(self.mem) else 0, heard) // MIN * MIN
             if upto <= self.saved_to:
                 return
             lo = self.saved_to
@@ -668,6 +541,8 @@ class LiveService:
         return lo, self.run_t0
 
     def missing(self) -> list[tuple[int, int]]:
+        if not self.api.backfill:
+            return []  # nothing can be fetched: what is not covered stays candles only
         lo, hi = self.fill_window()
         lo = lo // MIN * MIN
         out = []
@@ -690,6 +565,8 @@ class LiveService:
     # ---------------------------------------------------------------- background fill
     async def fill_loop(self):
         await self.ready.wait()
+        if not self.api.backfill:
+            return
         while True:
             todo = self.missing() if self.connected or self.run_t0 else []
             if not todo:
@@ -708,7 +585,7 @@ class LiveService:
             except Exception as e:
                 cause = e.cause if isinstance(e, Partial) else e
                 what = f"error {cause.response.status_code}" if isinstance(cause, httpx.HTTPStatusError) else type(cause).__name__
-                self.fill_notice = f"Binance did not answer ({what}); trying again, nothing fetched so far is lost"
+                self.fill_notice = f"{self.api.name} did not answer ({what}); trying again, nothing fetched so far is lost"
                 if isinstance(e, Partial) and e.rows:
                     # save the complete part: every whole minute that arrived
                     cut = e.rows[-1]["T"] // MIN * MIN  # whole minutes (the chart joins pieces on minutes)
@@ -752,26 +629,28 @@ class LiveService:
                 await self.check_archives()
 
     async def check_archives(self):
+        if not self.api.has_archive:
+            return
         today = day_start(self.api.now())
         for d0 in range(max(self.range_from, today - 7 * DAY), today, DAY):
             day = iso_day(d0)
             if self.is_archived(day):
                 continue
             try:
-                if not await archive_out(self.symbol, day):
+                if not await self.api.archive_out(day):
                     continue
-                await asyncio.to_thread(archive.ensure_day, self.symbol, day, lambda m, f: None)
+                await asyncio.to_thread(archive.ensure_day, self.key, day, lambda m, f: None)
             except Exception as e:
                 self.notice = f"Archive of {day} not ready yet ({type(e).__name__})"
                 continue
             self.archived.add(day)
             f = self.files.pop(day, None)
-            shutil.rmtree((f.dir if f else LIVE_DIR / self.symbol / day), ignore_errors=True)
+            shutil.rmtree((f.dir if f else paths.live_dir(self.key) / day), ignore_errors=True)
             self.broadcast({"type": "archived", "day": day})
 
     def notice_text(self) -> str:
         if self.api.paused_for() > 0:
-            return f"Binance asked to slow down: no requests for {math.ceil(self.api.paused_for())} s"
+            return f"{self.api.name} asked to slow down: no requests for {math.ceil(self.api.paused_for())} s"
         if not self.connected:
             return self.notice
         return self.fill_notice
@@ -832,6 +711,7 @@ class LiveService:
         details = self.fill_details(total, left, upto)
         return {
             "connected": self.connected, "error": self.error, "notice": self.notice_text(),
+            "provider": self.api.name, "backfill": self.api.backfill, "recording": self.key in recording_keys(),
             "offset": self.api.offset, "delay": statistics.median(self.delays) if self.delays else None,
             "upto": upto, "disconnects": self.disconnects,
             "fill": {"hours": self.fill_hours, "from": lo, "to": hi, "total": total, "left": left,
@@ -856,18 +736,29 @@ class LiveService:
 
 
 # ------------------------------------------------------------------ all symbols
+_recording_cache: tuple[float, set[str]] = (0.0, set())
+
+
+def recording_keys() -> set[str]:
+    """Instruments being recorded (see instruments.recording), cached for a second."""
+    global _recording_cache
+    if time.monotonic() - _recording_cache[0] > 1:
+        _recording_cache = (time.monotonic(), set(instruments.recording()))
+    return _recording_cache[1]
+
+
 class Hub:
     def __init__(self):
         self.services: dict[str, LiveService] = {}
         self.lock = asyncio.Lock()
         self.reaper: asyncio.Task | None = None
 
-    async def get(self, symbol: str) -> LiveService:
+    async def get(self, inst: Instrument) -> LiveService:
         async with self.lock:  # (held only briefly: starting a symbol must not hold up the others)
-            s = self.services.get(symbol)
+            s = self.services.get(inst.key)
             if s is None or (s.error and s.starting.done()):
                 old = s
-                s = self.services[symbol] = LiveService(symbol)
+                s = self.services[inst.key] = LiveService(inst)
                 s.starting = asyncio.create_task(self._start(s, old))
             if self.reaper is None:
                 self.reaper = asyncio.create_task(self.reap())
@@ -885,10 +776,22 @@ class Hub:
         while True:
             await asyncio.sleep(30)
             async with self.lock:
+                rec = recording_keys()
                 for sym, s in list(self.services.items()):
+                    if sym in rec:
+                        continue  # recorded: kept running without browsers
                     if not s.clients and time.monotonic() - s.last_client > IDLE_STOP_S:
                         await s.stop()
                         del self.services[sym]
+
+    async def start_recording(self):
+        """Start every instrument that is to be recorded (at app start, and when recording is switched on)."""
+        global _recording_cache
+        _recording_cache = (0.0, set())
+        for key in recording_keys():
+            inst = instruments.resolve(key)
+            if inst is not None:
+                asyncio.create_task(self.get(inst))  # (errors are kept on the service and shown in the status)
 
     async def stop_all(self):
         for s in self.services.values():

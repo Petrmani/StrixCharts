@@ -68,7 +68,7 @@ const af = decodeFeed(await (await fetch(`${APP}/api/feed?symbol=BTCUSDT&start=2
 const bx = { secs: browser.secs.filter((x) => +x.split(" ")[0] < MID), orders: browser.orders.filter((x) => +x.split(" ")[0] < MID * 1000) };
 bad += compare(`browser (live) vs archive ${hms(W0)}-24:00`, bx, digest(af, W0, MID), true);
 const fs = await import("node:fs");
-console.log("live folder of 2026-11-21 deleted:", !fs.existsSync(`${process.env.APP_DIR}/data/live/BTCUSDT/2026-11-21`), "; 2026-11-22 runs:", fs.readFileSync(`${process.env.APP_DIR}/data/live/BTCUSDT/2026-11-22/runs.json`, "utf8"));
+console.log("live folder of 2026-11-21 deleted:", !fs.existsSync(`${process.env.APP_DIR}/data/binance-usdm/live/BTCUSDT/2026-11-21`), "; 2026-11-22 runs:", fs.readFileSync(`${process.env.APP_DIR}/data/binance-usdm/live/BTCUSDT/2026-11-22/runs.json`, "utf8"));
 console.log("stand-in stats:", JSON.stringify(await ctl("/ctl/stats", "GET")));
 console.log("page errors:", b.errors.slice(0, 3));
 console.log(bad ? `${bad} FAILURES` : "ALL OK");

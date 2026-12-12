@@ -1,12 +1,14 @@
 import os
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
-RAW_DIR = DATA_DIR / "raw"            # downloaded zip archives
-DAYS_DIR = DATA_DIR / "days"          # one folder per symbol per day (see store.py)
+# The app's own files (web/, README.md): next to server/, or inside the desktop build (PyInstaller unpacks to _MEIPASS)
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+# Downloaded and recorded data: data/ next to Start.bat, or the desktop app's folder in the user profile (the
+# installed program folder is read-only)
+DATA_DIR = Path(os.environ["ORDERFLOW_DATA_DIR"]) if os.environ.get("ORDERFLOW_DATA_DIR") else ROOT / "data"
+DESKTOP = os.environ.get("ORDERFLOW_DESKTOP") == "1"  # started by the desktop app (see desktop/main.js)
 OLD_TRADES_DIR = DATA_DIR / "trades"  # m01/m02 format, migrated automatically
-LIVE_DIR = DATA_DIR / "live"          # trades fetched live for days without an archive yet (see live.py)
 TMP_DIR = DATA_DIR / "tmp"
 WEB_DIR = ROOT / "web"                # built frontend (shipped, no Node needed)
 
@@ -23,6 +25,9 @@ BINANCE_REST = os.environ.get("ORDERFLOW_BINANCE_REST", "https://fapi.binance.co
 BINANCE_WS = os.environ.get("ORDERFLOW_BINANCE_WS", "wss://fstream.binance.com/market/ws")
 # the order book's depth stream is on Binance's "public" address (the "market" one does not carry it)
 BINANCE_DEPTH_WS = os.environ.get("ORDERFLOW_BINANCE_DEPTH_WS", "wss://fstream.binance.com/public/ws")
+# Hyperliquid (public info API and websocket; the environment variables only exist for tests against a stand-in)
+HL_REST = os.environ.get("ORDERFLOW_HL_REST", "https://api.hyperliquid.xyz")
+HL_WS = os.environ.get("ORDERFLOW_HL_WS", "wss://api.hyperliquid.xyz/ws")
 # test hooks (losing an order book update on purpose): only when this is set
 TEST_HOOKS = os.environ.get("ORDERFLOW_TEST") == "1"
 LIVE_WEIGHT_SHARE = 0.95         # Binance counts request weight per minute for the whole connection (other programs
@@ -32,12 +37,8 @@ LIVE_ARCHIVE_CHECK_S = int(os.environ.get("ORDERFLOW_ARCHIVE_CHECK_S", "600"))
 LIVE_CLOCK_SYNC_S = int(os.environ.get("ORDERFLOW_CLOCK_SYNC_S", "300"))
 LIVE_TRADES_DAYS = 2             # Binance only hands out single trades for the last 2 days
 
-# Supported symbols. tick = exchange price tick size.
-SYMBOLS = {
-    "BTCUSDT": {"tick": 0.1, "precision": 1},
-    "ETHUSDT": {"tick": 0.01, "precision": 2},
-    "SOLUSDT": {"tick": 0.01, "precision": 2},
-}
+# Instruments come from the providers themselves (see instruments.py and providers/); data folders per provider
+# and instrument are in paths.py.
 
 # Timeframes in seconds. Candles are built directly from trades, so sub-minute works too.
 TIMEFRAMES = {

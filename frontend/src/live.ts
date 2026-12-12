@@ -23,6 +23,8 @@ export interface LiveHooks {
   onError(msg: string): void;
   /** Something failed that live mode cannot fix in place: `what` in plain words. The page starts live over. */
   onFailure(what: string, err: unknown): void;
+  /** The server started a new run (a provider without past trades lost the connection): reload, saying `note`. */
+  onRestart(note: string): void;
 }
 
 interface Piece { t0: number; t1: number; kind: "trades" | "minutes" } // seconds
@@ -67,7 +69,7 @@ export class Live {
   /** `progress` gets a text and 0..1. Resolves when the chart can be shown (stream running). */
   async open(symbol: string, back: number, progress: (msg: string, f: number | null) => void) {
     this.symbol = symbol;
-    progress("Connecting to Binance...", null);
+    progress("Connecting...", null);
     const plan = this.plan = await getLivePlan(symbol, back);
     this.from = plan.start;
     this.status = plan.status;
@@ -174,6 +176,10 @@ export class Live {
       this.scheduleRebuild();
     } else if (m.type === "archived") {
       this.archived(m.day);
+    } else if (m.type === "restart") {
+      if (this.closed) return;
+      this.close();
+      this.hooks.onRestart(m.message);
     } else if (m.type === "reset") {
       this.fail("Catching up after the browser fell behind", new Error("the server no longer has those trades"));
     } else if (m.type === "error") {

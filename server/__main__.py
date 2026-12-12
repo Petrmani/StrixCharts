@@ -1,8 +1,10 @@
 """Start the StrixCharts server:  python -m server  [--no-browser]"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import socket
 import sys
 import threading
@@ -43,7 +45,36 @@ def port_free(port: int) -> bool:
             return False
 
 
+def desktop() -> None:
+    """Started by the desktop app: exactly the port it chose, no browser, a line it waits for, then serve.
+    The app holds our stdin open; when it closes (the app quit or crashed) the server stops too."""
+    from .app import app
+
+    def parent_watch():
+        try:
+            while sys.stdin.buffer.read(1024):
+                pass
+        finally:
+            os._exit(0)
+
+    threading.Thread(target=parent_watch, daemon=True).start()
+    logging.getLogger("asyncio").addFilter(QuietDisconnects())
+    server = uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=config.PORT, log_level="warning"))
+
+    async def announce():
+        while not server.started:
+            await asyncio.sleep(0.05)
+        print(f"STRIXCHARTS READY {config.PORT}", flush=True)
+
+    async def run():
+        await asyncio.gather(server.serve(), announce())
+
+    asyncio.run(run())
+
+
 def main() -> None:
+    if config.DESKTOP:
+        return desktop()
     open_browser = "--no-browser" not in sys.argv
     port = config.PORT
 
