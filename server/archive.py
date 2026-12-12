@@ -9,6 +9,7 @@ Flow per day: download zip (checksum verified) -> read trades -> store.build_day
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import ssl
 import threading
@@ -51,7 +52,53 @@ def old_trades_path(key: str, day: str) -> Path:
 
 
 def is_cached(key: str, day: str) -> bool:
-    return store.is_complete(key, day)
+    if paths.split_key(key)[0] == binance_usdm.ID:
+        return store.is_complete(key, day)
+    # built from recordings: still the same recordings?
+    try:
+        return store.is_complete(key, day) and store.read_meta(key, day).get("recorded_runs") == _recorded_runs(key, day)
+    except (OSError, ValueError):
+        return False
+
+
+def _recorded_runs(key: str, day: str) -> list[list[int]] | None:
+    """Stretches of the day whose every trade was recorded (live mode, see live.DayFiles), or None."""
+    f = paths.live_dir(key) / day / "runs.json"
+    if not f.exists():
+        return None
+    return [[r["t0"], r["t1"]] for r in json.loads(f.read_text())["runs"]]
+
+
+def recorded_summary(key: str, days: list[str]) -> dict:
+    """How much of each day was recorded (ms), for providers without an archive."""
+    out = {}
+    for day in days:
+        runs = _recorded_runs(key, day) or []
+        out[day] = {"recorded_ms": sum(b - a for a, b in runs), "runs": runs}
+    return out
+
+
+def _build_recorded(key: str, day: str, progress: Progress) -> None:
+    """A finished day of a provider without an archive, from what live mode recorded. Time that was not recorded
+    has no trades in the store: the chart shows it as a gap, never as zero."""
+    from . import live  # (live imports this module)
+
+    symbol = paths.split_key(key)[1]
+    runs = _recorded_runs(key, day)
+    if not runs:
+        raise ArchiveError(f"Nothing was recorded for {symbol} on {day}. Hyperliquid has no trade archive: only time "
+                           "StrixCharts was connected (Live, or Record) has trades.")
+    saved = json.loads((paths.live_dir(key) / day / "runs.json").read_text())
+    files = sorted((paths.live_dir(key) / day).glob("[0-2][0-9].parquet"))
+    if not files:
+        raise ArchiveError(f"No trades were recorded for {symbol} on {day} (the market was quiet while recording).")
+    progress(f"Building {symbol} {day} from its recordings...", None)
+    df = pl.concat([pl.read_parquet(f) for f in files]).unique("id", keep="first").sort("id")
+    trades = live.trade_frame(df, saved["dp"], saved["dq"])
+    store.build_day(key, day, trades, {"source": "recorded", "recorded_runs": runs,
+                                       "recorded_ms": sum(b - a for a, b in runs)})
+    from . import bars  # (bars imports this module)
+    bars.forget(key)  # the day may have been built before from fewer recordings
 
 
 def _download(key: str, day: str, progress: Progress) -> Path:
@@ -160,8 +207,13 @@ def ensure_day(key: str, day: str, progress: Progress) -> None:
     """Make sure one day is in the store. Raw inputs are deleted once the day is built and verified."""
     provider, symbol = paths.split_key(key)
     if provider != binance_usdm.ID:
-        raise ArchiveError(f"{symbol} has no trade archive to download. Press Live (with Days back) to see the time "
-                           "this app recorded, with 1-minute candles for the rest; Record keeps it recording.")
+        with _lock_for(key, day):
+            if not is_cached(key, day):
+                try:
+                    _build_recorded(key, day, progress)
+                except store.StoreError as e:
+                    raise ArchiveError(str(e)) from e
+        return
     with _lock_for(key, day):
         if is_cached(key, day):
             return

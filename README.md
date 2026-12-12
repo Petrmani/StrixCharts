@@ -1,27 +1,145 @@
-# StrixCharts
+<div align="center">
 
-<img src="frontend/public/owl-192.png" width="96" align="right" alt="StrixCharts owl">
+<img src="frontend/public/owl-192.png" width="112" alt="StrixCharts owl">
 
+# StrixCharts · multi-exchange fork
 
-Free order flow charts for every Binance USDT-M and Hyperliquid perpetual (crypto, TradFi proxies and HIP-3 markets
-such as xyz:GOLD or xyz:XYZ100): footprint candles, big trades,
-volume / delta / CVD, VWAP, volume profiles, moving averages, drawing tools, a bar-by-bar replay, live charts, an
-order book ladder (DOM) and a liquidity heatmap (beta). It runs on your own computer and shows in your web browser.
-No account, no subscription, nothing to install system-wide.
+**Free order flow charts for Binance USDⓈ-M and Hyperliquid perpetuals, on your own computer.**<br>
+Footprints, big trades, delta and CVD, VWAP, profiles, replay, live DOM, and a side-by-side Compare Mode.
 
-Made by Strix Systems: videos on order flow trading at **[youtube.com/@strix.systems](https://www.youtube.com/@strix.systems)**.
-The **Help** link at the bottom of the app opens this guide.
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-2ea44f)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)](#download)
+[![Release](https://img.shields.io/github/v/release/Petrmani/StrixCharts?include_prereleases&label=release&color=f5c518)](https://github.com/Petrmani/StrixCharts/releases)
+[![Exchanges](https://img.shields.io/badge/data-Binance%20USD%E2%93%88--M%20%7C%20Hyperliquid-8a63d2)](#markets)
+[![Read-only](https://img.shields.io/badge/trading-read--only-555)](#security)
 
-Download and source code: **[github.com/strix-systems/StrixCharts](https://github.com/strix-systems/StrixCharts)**. Free to use, change and share
-(MIT licence, see [Licence](#licence)).
+[Download](#download) · [What this fork adds](#what-this-fork-adds) · [Compare Mode](#compare-mode) · [Roadmap](#roadmap) · [Full guide](#what-you-need)
 
-StrixCharts is free. If you want to support my work, you can leave a tip at **[ko-fi.com/strixsystems](https://ko-fi.com/strixsystems)**.
+</div>
+
+> [!NOTE]
+> This is an independent fork of **[strix-systems/StrixCharts](https://github.com/strix-systems/StrixCharts)**, the
+> order flow app by Strix Systems (MIT licence). All credit for the original app goes to its author. This fork adds
+> Hyperliquid, Compare Mode and a Windows desktop app. It is not an official Strix Systems release, and problems with
+> it belong here, not upstream.
+
+<p align="center">
+  <img src=".github/media/history.png" alt="StrixCharts: BTCUSDT on 10 Oct 2025 with big trades, VWAP, volume, delta and CVD" width="100%">
+</p>
+
+## Download
+
+**Windows 10 / 11:** get `StrixCharts-Setup-<version>.exe` from
+**[Releases](https://github.com/Petrmani/StrixCharts/releases)** and run it.
+
+- Installs for your user only. No administrator rights are needed.
+- The installer is not signed yet, so SmartScreen may warn you. Click **More info**, then **Run anyway**.
+- Your data stays in `%LOCALAPPDATA%\StrixCharts\data`. Uninstalling keeps it.
+- Prefer no installer? Download the source and double-click `Start.bat` (see [Start it](#start-it)).
+
+macOS and Linux builds are on the [roadmap](#roadmap). The source version runs there today with Python and `uv`.
+
+## What this fork adds
+
+| | Upstream StrixCharts | This fork |
+|---|---|---|
+| **Exchanges** | Binance USDⓈ-M | Binance USDⓈ-M **and Hyperliquid**, each dataset kept apart, never merged |
+| **Markets** | A fixed list (BTC, ETH, SOL) | Every perpetual, found automatically at start: about 370 on Hyperliquid, HIP-3 markets included |
+| **TradFi proxies** | Not labelled | Index, gold, silver and oil perpetuals on both exchanges, always labelled as proxies |
+| **Symbol picker** | Drop-down | Searchable picker with exchange badges and recent symbols (press `/`) |
+| **Compare Mode** | No | One instrument on two exchanges, synced, with %, divergence, CVD, funding and OI |
+| **Hyperliquid live** | No | Live trades, order book ladder and **Record**, which builds history from what was recorded |
+| **Missing data** | Not applicable | Shown as **n/a** with the reason, never as zero |
+| **App** | `Start.bat` + your browser | Also a Windows desktop app with an installer |
+| **Security** | Local server | Locked-down window, strict CSP, server answers only the app (per-launch token) |
+
+## Markets
+
+- **Binance USDⓈ-M:** every USDT-M perpetual, with full trade history from Binance's free daily archive.
+- **Hyperliquid:** every perpetual on every dex, including HIP-3 builder markets such as `xyz:GOLD` or `xyz:XYZ100`.
+  Hyperliquid has no public trade history. Footprints and CVD exist for the time the app was connected or
+  **recording**. Earlier time shows 1-minute candles, with order flow marked n/a.
+- Instruments are named `<exchange>:<symbol>` (`binance-usdm:QQQUSDT`, `hyperliquid:xyz:GOLD`). No symbol is
+  hardcoded. A new listing appears at the next start.
+
+> [!WARNING]
+> **TradFi perpetuals are proxies, not the real market.** `QQQUSDT` and `SPYUSDT` track ETFs, and `XAUUSDT`,
+> `XAGUSDT` and `CLUSDT` track commodities. HIP-3 markets such as `xyz:XYZ100` or `xyz:GOLD` use a builder's own
+> price feed. They are crypto-exchange perpetuals priced by that exchange's index or oracle. They are **not** CME,
+> Nasdaq or exchange data for the underlying. The app labels them as proxies wherever they appear.
+
+## Compare Mode
+
+One instrument on two exchanges, side by side. For example, `QQQUSDT` (Binance) against `xyz:XYZ100`
+(Hyperliquid), or `XAUUSDT` against `xyz:GOLD`.
+
+<p align="center">
+  <img src=".github/media/compare.png" alt="Compare Mode: XAUUSDT on Binance against xyz:GOLD on Hyperliquid over one week" width="100%">
+</p>
+
+- **Two charts**, one per exchange. Each is fetched from its own exchange and never merged with the other.
+- **Performance in %** from the first candle both have, so different price levels can be compared.
+- **Divergence** in percentage points, plus the price gap when both quote the same thing.
+- **CVD, funding per hour and open interest** under the charts. Data an exchange does not provide shows n/a with
+  the reason.
+- Timeframe, scrolling and crosshair stay in sync. Timeframes run from 1 minute to 1 day, over up to a year.
+
+## Security
+
+- **Read-only:** the app never places orders, never asks for API keys and has no account.
+- **Desktop window:**
+  - Electron with context isolation and a sandbox.
+  - No Node.js in the page and a strict Content-Security-Policy.
+  - Requests go only to the app's own local server. Outside links open in your browser.
+- **Local server:**
+  - Listens on `localhost` only.
+  - Refuses other websites.
+  - In the desktop app, it answers only the window that holds that launch's token.
+  - It stops when the app closes, even after a crash.
+- **Network:** nothing leaves your computer except requests for public market data, to Binance and Hyperliquid.
+
+## Stability
+
+Results from an 8-hour run of the v1.0 server on Windows. It recorded six live markets: three on Binance and three
+on Hyperliquid. Two live charts were open with the order book on.
+
+| | Result |
+|---|---|
+| CPU | 4.4% of one core on average, 10.7% at peak |
+| Memory | Level at 280–330 MB after the first hours, no growth after that |
+| Errors | None |
+| Reconnects | Binance 0. Hyperliquid 3–6 per market, each recovered by itself |
+| Lost time | About 2–4 minutes per Hyperliquid market in 4 h 42 min (no backfill there), none on Binance |
+
+A 24-hour run is in progress.
+
+## Roadmap
+
+- [x] Hyperliquid next to Binance, behind a provider layer (v1.0)
+- [x] Windows desktop app with an installer (v1.0)
+- [x] Compare Mode (v1.1, preview)
+- [ ] macOS and Linux builds
+- [ ] Alerts and replay improvements (v1.2)
+- [ ] Instrument management page and watchlist
+- [ ] Code-signed installer
+
+## Credits
+
+- **[StrixCharts](https://github.com/strix-systems/StrixCharts)** by **Strix Systems**: the original app, its order
+  flow engine and most of this guide. The original author makes videos on order flow trading at
+  **[youtube.com/@strix.systems](https://www.youtube.com/@strix.systems)**. You can support their work at
+  **[ko-fi.com/strixsystems](https://ko-fi.com/strixsystems)**. The YouTube link inside the app goes to them.
+- Charts by [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/).
+
+---
+
+*The rest of this page is the full user guide, the original StrixCharts guide extended for this fork.*
 
 ## What you need
 
 - A Windows 10 or 11 computer with an internet connection and a web browser (Edge, Chrome or Firefox).
 - About 400 MB free disk space to start, plus roughly 5-12 MB for every day of BTC data you look at.
-- Access to Binance from your country (see [Limits](#limits)).
+- Access to Binance and/or Hyperliquid from your country (see [Limits](#limits)).
 
 You do not need Python, Node.js or any programming knowledge. You never have to type anything in a terminal.
 
@@ -39,7 +157,7 @@ The rest of this guide applies to the desktop app as well (its folder is the dat
 
 ## Start it
 
-1. Download the app as a zip: on [its GitHub page](https://github.com/strix-systems/StrixCharts) click the green **Code** button, then **Download ZIP**.
+1. Download the app as a zip: on [its GitHub page](https://github.com/Petrmani/StrixCharts) click the green **Code** button, then **Download ZIP**.
    Unzip it into a folder of your own, for example `Documents\StrixCharts`. Do not run it from inside the zip.
 2. Open that folder and double-click **`Start.bat`**.
    - Windows may warn you the first time, because the file came from the internet and is not signed: on a blue
@@ -96,6 +214,14 @@ same features switched on.
   the candles. Brighter = more size waiting at that price.
 - **Text size**: Small to Extra large for everything at once.
 - **Saved views**: the address bar always holds what you are looking at; bookmark it to come back to the same view.
+- **Compare** (toolbar): one instrument on two exchanges side by side, for example QQQUSDT (Binance) against xyz:XYZ100
+  (Hyperliquid) or XAUUSDT against xyz:GOLD. Each side comes from its own exchange and is never merged with the other.
+  Below the two charts: performance in % from the first time both have a candle (so different price levels compare),
+  the divergence in percentage points, the price gap when both quote the same thing, CVD, funding per hour and open
+  interest. What an exchange does not give shows n/a with the reason (Hyperliquid has no buy/sell split in its candles
+  and no open interest history; Binance keeps open interest for 30 days). Timeframe, scrolling and the crosshair move
+  all three charts together; 1 minute to 1 day, up to a year (at most 5,000 candles, a longer range picks a longer
+  timeframe). From a BTC chart it picks Hyperliquid's BTC as the other side; otherwise choose it with the second picker.
 
 The [feature guide](#feature-guide) further down explains each one in detail.
 
@@ -106,7 +232,10 @@ The [feature guide](#feature-guide) further down explains each one in detail.
 - **Hyperliquid gives no past trades.** Footprints, big trades, delta and CVD exist only for the time StrixCharts was
   connected; earlier time shows 1-minute candles (striped) with those values marked n/a, never as zero. Press **Record**
   in the live bar to keep a market recording while the app runs, also with its chart closed. If the connection drops,
-  that stretch stays candles only. Hyperliquid's order book has 20 levels a side and is refreshed once a second.
+  that stretch stays candles only, and so does a connection that stays open but stops answering (it is closed
+  and opened again within about 15 s). Its 1-minute candles reach back about 3.5 days. Hyperliquid's order book
+  has 20 levels a side and is refreshed once a second. History of a Hyperliquid market shows the recorded time
+  of finished days; the status line says how many hours that is.
 - **HIP-3 markets are proxies** too (xyz:GOLD, xyz:XYZ100, ...): perpetuals a builder runs on its own price feed.
 - **TradFi perpetuals are proxies.** QQQUSDT and SPYUSDT track ETFs, XAUUSDT, XAGUSDT and CLUSDT track commodities:
   they are Binance's own markets, not CME, Nasdaq or exchange data for the underlying.
@@ -127,7 +256,8 @@ The [feature guide](#feature-guide) further down explains each one in detail.
 ## Where your data goes
 
 Everything stays in the app's folder on your computer. Nothing is sent anywhere except the requests for market
-data to Binance (data.binance.vision for the archive, fapi / fstream.binance.com for live).
+data to Binance (data.binance.vision for the archive, fapi / fstream.binance.com for live) and Hyperliquid
+(api.hyperliquid.xyz).
 
 | Folder | What it is |
 |---|---|
@@ -279,6 +409,20 @@ except `data/binance-usdm/drawings`.
 
 Example: http://localhost:8765/?symbol=BTCUSDT&start=2025-10-10&end=2025-10-10&tf=1m
 
+## Settings
+
+Everything you set on the chart (symbol, dates, timeframe, panes, footprint, bubbles, VWAP, profiles, averages, live
+Days back and Fill last) is in the page address, so a bookmark brings it back. A few things are kept by the app itself:
+
+| Setting | Where | Kept in |
+|---|---|---|
+| Text size | the gear at the right of the toolbar | this browser / the desktop window |
+| Drawing styles, recent symbols | used automatically | this browser / the desktop window |
+| Record (Hyperliquid markets) | the live bar | `data/app.sqlite3` |
+| Drawings | the pencil at the top left of the chart | `data/<exchange>/drawings/` |
+
+For a second copy, or tests: `ORDERFLOW_PORT` sets the port (default 8765) and `ORDERFLOW_DATA_DIR` the data folder.
+
 ## Disk space
 
 Each day is downloaded as a zip, converted, checked, and then the zip is deleted. What is kept per day:
@@ -318,10 +462,30 @@ archive while live, a replay of today that catches up and goes live, the request
 (app started with `ORDERFLOW_TEST=1`) checks the order book against Binance's own (REST snapshot rolled forward with
 its depth stream), a missed update, a lost change and a symbol switch.
 
+### Adding instruments
+
+Nothing to do: every instrument comes from the exchanges each time the app starts (Binance `exchangeInfo`,
+Hyperliquid `perpDexs` and `metaAndAssetCtxs` for every dex) and is kept in `data/app.sqlite3`, so a new listing shows
+up at the next start and the last known list is used when an exchange does not answer. Instruments are named
+`<provider>:<symbol>` (`binance-usdm:QQQUSDT`, `hyperliquid:xyz:GOLD`); nothing in the code names a symbol.
+
+### Adding a provider
+
+1. Add a module to `server/providers/` and list it in `PROVIDERS` (`server/providers/__init__.py`). It offers `ID`,
+   `VENUE`, `SHORT` (the badge), `LIVE_HOST`, `ARCHIVE_HOST` (or `None`), `async list_instruments()` returning
+   `instruments.Instrument` (set `is_proxy` for anything that tracks another market), and `live_api(symbol)`.
+2. The live client offers what `server/live.py` lists at its top: decimals, the websocket address and subscriptions,
+   `parse()` into trade rows, `candles()` as `normalized.Candle` (leave what the exchange does not give as `None`: it
+   shows as n/a), limits, `make_book()`. Set `backfill` if past trades can be fetched by id (holes are then filled).
+3. History: a free daily trade archive (see `archive.py` for Binance), or none, and history is what was recorded.
+4. Data goes to `data/<ID>/` by itself and is never mixed with another provider's.
+5. Tests: a local stand-in like `tests/hl_standin_test.py`, and a browser check like `tests/hl_live_check.mjs`.
+
 ## Licence
 
 StrixCharts is free software under the MIT licence: you may use, copy, change and share it. The full text is in
-the `LICENSE` file next to `Start.bat`.
+the `LICENSE` file next to `Start.bat`. The original copyright of Strix Systems stays in it; this fork adds its
+changes under the same licence.
 
 Charts by [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/) (Apache License 2.0,
 © TradingView, Inc.).

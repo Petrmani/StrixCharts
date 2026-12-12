@@ -332,3 +332,70 @@ async def list_instruments():
             listed_at=s.get("onboardDate"),
         ))
     return out
+
+
+# ------------------------------------------------------------------ compare mode (exchange candles, funding, OI)
+async def compare_candles(symbol: str, tf: str, t0: int, t1: int):
+    """Binance's own klines in [t0, t1): with the taker buy volume, so CVD is known."""
+    api = live_api(symbol)
+    out, step = [], {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}[tf]
+    try:
+        while t0 < t1:
+            rows = await api.get("/fapi/v1/klines", {"symbol": symbol, "interval": tf, "startTime": t0, "endTime": t1 - 1,
+                                                     "limit": 1500}, 10)
+            if not rows:
+                break
+            out += [r for r in rows if r[0] < t1]
+            t0 = rows[-1][0] + step
+    finally:
+        await api.close()
+    return klines_to_candles(out)
+
+
+async def funding(symbol: str, t0: int, t1: int) -> list[tuple[int, float]]:
+    """Funding events (time ms, rate per event) in [t0, t1)."""
+    api = live_api(symbol)
+    out: list[tuple[int, float]] = []
+    try:
+        while t0 < t1:
+            rows = await api.get("/fapi/v1/fundingRate", {"symbol": symbol, "startTime": t0, "endTime": t1 - 1,
+                                                          "limit": 1000}, 1)
+            if not rows:
+                break
+            out += [(int(r["fundingTime"]), float(r["fundingRate"])) for r in rows]
+            if len(rows) < 1000:
+                break
+            t0 = int(rows[-1]["fundingTime"]) + 1
+    finally:
+        await api.close()
+    return out
+
+
+OI_DAYS = 30  # Binance keeps open interest history for the last 30 days only
+
+
+async def open_interest(symbol: str, tf: str, t0: int, t1: int) -> tuple[list[tuple[int, float]], str | None]:
+    """Open interest in USD per period, and why part of [t0, t1) has none (None if all of it is there)."""
+    period = {"1m": "5m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}[tf]
+    step = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}[period]
+    floor = int(time.time() * 1000) - OI_DAYS * 86_400_000 + 3_600_000
+    note = f"Binance keeps open interest for the last {OI_DAYS} days only" if t0 < floor else None
+    a, b = max(t0, floor), t1 - 1
+    api = live_api(symbol)
+    got: dict[int, float] = {}
+    try:
+        # (Binance answers with the newest 500 of the window: page backwards from the end)
+        while a <= b:
+            rows = await api.get("/futures/data/openInterestHist", {"symbol": symbol, "period": period, "startTime": a,
+                                                                    "endTime": b, "limit": 500}, 1)
+            if not rows:
+                break
+            for r in rows:
+                got[int(r["timestamp"])] = float(r["sumOpenInterestValue"])
+            first = min(int(r["timestamp"]) for r in rows)
+            if len(rows) < 500 or first <= a:
+                break
+            b = first - step
+    finally:
+        await api.close()
+    return sorted(got.items()), note

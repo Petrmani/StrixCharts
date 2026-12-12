@@ -205,11 +205,12 @@
       <div class="group tf-group mode-switch" id="mode-switch" title="History, replay or live">
         <button class="btn" data-mode="history" title="History: the days you loaded">History</button>
         <button class="btn" data-mode="replay" title="Replay: play a day back as it happened">Replay</button>
-        <button class="btn" data-mode="live" title="Live data from Binance, trade by trade"><span class="lv-dot"></span>Live</button>
+        <button class="btn" data-mode="live" title="Live data, trade by trade"><span class="lv-dot"></span>Live</button>
       </div>
       <!-- (the buttons before m20: kept, hidden, for the same routes) -->
       <button id="rp-toggle" class="btn hidden" title="Bar replay: play a day back as it happened">Replay</button>
       <button id="lv-toggle" class="btn hidden" title="Live data from Binance, trade by trade"><span class="lv-dot"></span>Live</button>
+      <button id="cmp-toggle" class="btn" title="Compare one instrument on two exchanges side by side (Binance and Hyperliquid): performance, divergence, CVD, funding, open interest">Compare</button>
       <button id="dom-toggle" class="btn live-only" title="Order book ladder (DOM), live mode only">DOM</button>
       <div class="split live-only" id="hm-split">
         <button id="hm-toggle" class="btn" title="Liquidity heatmap (beta), live mode only">Heatmap (beta)</button>
@@ -291,6 +292,7 @@
     <div id="proxy-note" class="proxy-note hidden" role="note"></div>
 
     <div class="work">
+    <section id="compare" class="compare hidden" aria-label="Compare"></section>
     <main class="chart-wrap">
       <div id="chart"></div>
       <button id="auto-scale" class="auto-scale active hidden">Auto</button>

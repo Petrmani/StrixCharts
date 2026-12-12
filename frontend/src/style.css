@@ -424,3 +424,20 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .proxy-note { padding: 5px 14px; font-size: 12px; color: #d9c48a; background: rgba(227, 179, 65, .07);
   border-bottom: 1px solid rgba(227, 179, 65, .25); border-left: 3px solid #e3b341; }
 .proxy-note b { color: #e3b341; margin-right: 6px; }
+
+/* ---------- compare mode: two exchanges side by side ---------- */
+.work { position: relative; }
+.compare { position: absolute; inset: 0; z-index: 30; background: var(--bg); display: flex; flex-direction: column; }
+.cmp-bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
+.cmp-title { font-weight: 600; }
+.cmp-status { color: var(--muted); font-size: 12px; }
+.sym-btn.cmp-a { border-color: rgba(240, 185, 11, .5); }
+.sym-btn.cmp-b { border-color: rgba(80, 210, 193, .5); }
+.cmp-grid { flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 42% 58%; min-height: 0; }
+.cmp-cell { position: relative; min-height: 0; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.cmp-wide { grid-column: 1 / 3; }
+.cmp-chart { position: absolute; inset: 0; }
+.cmp-legend { position: absolute; left: 8px; top: 4px; z-index: 3; display: flex; gap: 10px; flex-wrap: wrap; }
+#cmp-rel-legends .cmp-legend { top: -999px; }
+.legend b.na, .cmp-legend b.na { color: #6e7681; font-weight: 400; }
+.na-big { color: #6e7681; font-size: 13px; }

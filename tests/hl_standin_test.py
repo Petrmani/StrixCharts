@@ -8,6 +8,7 @@ then drops the connection. Minutes are shortened to 5 s so it runs in about half
   3. a dropped connection ends the run: browsers get "restart", the hole stays uncovered, the old run is on disk
   4. candles come without buy/sell split and traded value (None), with the trade count
   5. the order book (asked for once a second) reaches a subscribed browser as a full copy, then as changes
+  3b. a stalled connection (open, silent, no pongs) stops coverage at once and is replaced within ~15 s
 """
 import asyncio
 import json
@@ -40,7 +41,7 @@ def check(ok: bool, text: str) -> None:
 
 # ------------------------------------------------------------------ the stand-in
 mock = FastAPI()
-ctl = {"quiet_until": 0.0, "drop": False, "book": 0}
+ctl = {"quiet_until": 0.0, "drop": False, "book": 0, "freeze": 0.0}
 
 
 @mock.post("/info")
@@ -74,6 +75,12 @@ async def ws(sock: WebSocket):
     i = 0
     while not ctl["drop"]:
         await asyncio.sleep(0.2)
+        if ctl["freeze"]:
+            # a stalled connection: open, but nothing comes through any more, not even pongs (the stand-in's
+            # event loop is blocked, so it cannot answer pings either)
+            secs, ctl["freeze"] = ctl["freeze"], 0.0
+            time.sleep(secs)
+            break
         if time.time() < ctl["quiet_until"]:
             continue
         i += 1
@@ -136,6 +143,29 @@ async def main():
     cov = s.covered(day)
     hole = [(a, b) for (_, a), (b, _) in zip(cov, cov[1:])]
     check(len(cov) >= 2 and hole and hole[0][1] == run2, f"the hole stays uncovered: {[(a - run1, b - run1) for a, b in hole]} ms")
+
+    # 3b) a stalled connection: never drops, sends nothing
+    run2 = s.run_t0
+    await asyncio.sleep(live.MIN / 1000 * 1.2)
+    frozen_at = int(time.time() * 1000)
+    ctl["freeze"] = 25.0
+    await asyncio.sleep(6)
+    upto_a, _ = s.snapshot()
+    await asyncio.sleep(4)
+    upto_b, _ = s.snapshot()
+    check(upto_b == upto_a and upto_a <= frozen_at + 2500,
+          f"stalled: coverage stops at {upto_a - frozen_at} ms after the stall and does not grow ({upto_b - upto_a} ms)")
+    deadline, said = time.time() + 40, ""
+    while time.time() < deadline and s.run_t0 == run2:
+        if "stopped answering" in s.notice:
+            said = s.notice
+        await asyncio.sleep(0.5)
+    check(bool(said), f"stalled: the unanswered ping closes the connection (\"{said}\")")
+    check(s.run_t0 > run2 and s.run_t0 - frozen_at < 45_000,
+          f"stalled: noticed and reconnected, new run {(s.run_t0 - frozen_at) / 1000:.0f} s after the stall")
+    cov = s.covered(live.iso_day(frozen_at))
+    inside = [(a, b) for a, b in cov if a < frozen_at + 20_000 and b > frozen_at + 3000]
+    check(not inside, f"the stalled time is not covered: {[(a - frozen_at, b - frozen_at) for a, b in inside]}")
 
     # 4) candles
     c = await s.api.candles(run1 // 60000 * 60000, run1 // 60000 * 60000 + 60000)

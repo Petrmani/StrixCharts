@@ -15,6 +15,7 @@ import asyncio
 import json
 import math
 import ssl
+import threading
 import time
 from collections import deque
 from decimal import Decimal
@@ -50,8 +51,41 @@ def _decimals(step: float) -> int:
     return max(0, -Decimal(repr(step)).normalize().as_tuple().exponent)
 
 
+class Budget:
+    """Hyperliquid's info weight limit is per IP: one count for every client of this app (each instrument's live
+    service, the order books, the instrument list), kept here because Hyperliquid does not report it."""
+
+    def __init__(self, limit: int = WEIGHT_LIMIT, share: float = 0.9, window: float = 60.0):
+        self.limit, self.budget, self.window = limit, int(limit * share), window
+        self.sent: deque[tuple[float, int]] = deque()  # (monotonic time, weight) of the last minute
+        self.lock = threading.Lock()                   # (threading: the app's loop and tests' loops share it)
+
+    def used_now(self) -> int:
+        with self.lock:
+            cut = time.monotonic() - self.window
+            while self.sent and self.sent[0][0] < cut:
+                self.sent.popleft()
+            return sum(w for _, w in self.sent)
+
+    async def take(self, weight: int):
+        """Wait until `weight` fits in the budget of the last minute, then count it."""
+        while True:
+            with self.lock:
+                cut = time.monotonic() - self.window
+                while self.sent and self.sent[0][0] < cut:
+                    self.sent.popleft()
+                if sum(w for _, w in self.sent) + weight <= self.budget:
+                    self.sent.append((time.monotonic(), weight))
+                    return
+                wait = self.sent[0][0] + self.window - time.monotonic()
+            await asyncio.sleep(max(0.05, wait))
+
+
+BUDGET = Budget()
+
+
 class Api:
-    """The info API within Hyperliquid's weight limit (counted here: Hyperliquid does not report it)."""
+    """The info API within Hyperliquid's weight limit (shared by every client of the app, see Budget)."""
 
     name = "Hyperliquid"
     backfill = False     # no past trades: a hole after a disconnect stays a hole (candles only)
@@ -64,10 +98,8 @@ class Api:
                                         headers={"User-Agent": "orderflow-app"})
         self.offset = 0.0            # (no server clock: this computer's clock)
         self.blocked: str | None = None
-        self.sent: deque[tuple[float, int]] = deque()  # (monotonic time, weight) of the last minute
-        self.lock = asyncio.Lock()
-        self.limit = WEIGHT_LIMIT
-        self.budget = int(WEIGHT_LIMIT * 0.9)
+        self.limit = BUDGET.limit
+        self.budget = BUDGET.budget
         self.pauses = 0
 
     # ---------------------------------------------------------------- limits and clock
@@ -75,10 +107,7 @@ class Api:
         return int(time.time() * 1000 + self.offset)
 
     def used_now(self) -> int:
-        cut = time.monotonic() - 60
-        while self.sent and self.sent[0][0] < cut:
-            self.sent.popleft()
-        return sum(w for _, w in self.sent)
+        return BUDGET.used_now()
 
     def paused_for(self) -> float:
         return 0.0
@@ -87,10 +116,7 @@ class Api:
         pass
 
     async def info(self, body: dict, weight: int = 20):
-        async with self.lock:
-            while self.used_now() + weight > self.budget:
-                await asyncio.sleep(max(0.05, self.sent[0][0] + 60 - time.monotonic()))
-            self.sent.append((time.monotonic(), weight))
+        await BUDGET.take(weight)
         r = await self.client.post("/info", json=body)
         r.raise_for_status()
         return r.json()
@@ -253,3 +279,51 @@ async def list_instruments():
         return out
     finally:
         await api.close()
+
+
+# ------------------------------------------------------------------ compare mode (exchange candles, funding, OI)
+async def compare_candles(symbol: str, tf: str, t0: int, t1: int):
+    """Hyperliquid's own candles in [t0, t1): no buy/sell split (CVD unknown), with the trade count."""
+    from ..normalized import Candle
+
+    api = Api(symbol)
+    out = []
+    try:
+        while t0 < t1:
+            rows = await api.info({"type": "candleSnapshot", "req": {"coin": symbol, "interval": tf, "startTime": t0,
+                                                                      "endTime": t1 - 1}}, 20 + 5000 // 60)
+            rows = [r for r in rows if t0 <= r["t"] < t1]
+            if not rows:
+                break
+            out += [Candle(t=r["t"], o=r["o"], h=r["h"], l=r["l"], c=r["c"], volume=r["v"], buy_volume=None,
+                           quote_volume=None, trades=int(r["n"])) for r in rows]
+            if len(rows) < 5000:
+                break
+            t0 = rows[-1]["t"] + 1
+    finally:
+        await api.close()
+    return out
+
+
+async def funding(symbol: str, t0: int, t1: int) -> list[tuple[int, float]]:
+    """Funding events (time ms, rate per event; Hyperliquid pays every hour) in [t0, t1)."""
+    api = Api(symbol)
+    out: list[tuple[int, float]] = []
+    try:
+        while t0 < t1:
+            rows = await api.info({"type": "fundingHistory", "coin": symbol, "startTime": t0, "endTime": t1 - 1})
+            rows = [r for r in rows if t0 <= r["time"] < t1]
+            if not rows:
+                break
+            out += [(int(r["time"]), float(r["fundingRate"])) for r in rows]
+            if len(rows) < 500:
+                break
+            t0 = rows[-1]["time"] + 1
+    finally:
+        await api.close()
+    return out
+
+
+async def open_interest(symbol: str, tf: str, t0: int, t1: int) -> tuple[list[tuple[int, float]], str | None]:
+    """Hyperliquid gives no open interest history: nothing, and why."""
+    return [], "Hyperliquid gives no open interest history (only the current value)"

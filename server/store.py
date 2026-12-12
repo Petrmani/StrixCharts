@@ -131,8 +131,9 @@ def trade_parts(trades: pl.DataFrame, dp: int, dq: int):
     return t, seconds, grid, orders
 
 
-def build_day(symbol: str, day: str, trades: pl.DataFrame) -> dict:
-    """trades: time-sorted columns ts (ms), price, qty, buyer_maker. Writes the day folder, returns meta."""
+def build_day(symbol: str, day: str, trades: pl.DataFrame, extra: dict | None = None) -> dict:
+    """trades: time-sorted columns ts (ms), price, qty, buyer_maker. Writes the day folder, returns meta.
+    `extra` goes into meta.json too (a day built from recordings says which time it covers)."""
     if trades.height == 0:
         raise StoreError(f"No trades for {symbol} {day}")
     dp, dq = _decimals(trades["price"]), _decimals(trades["qty"])
@@ -186,6 +187,7 @@ def build_day(symbol: str, day: str, trades: pl.DataFrame) -> dict:
         "big_threshold_qty": threshold / 10**dq,
         "big_orders": big.height,
         "bytes": {f.name: f.stat().st_size for f in tmp.iterdir()},
+        **(extra or {}),
     }
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
     shutil.rmtree(out, ignore_errors=True)

@@ -263,7 +263,9 @@ class LiveService:
         return f
 
     def is_archived(self, day: str) -> bool:
-        return day in self.archived or store.is_complete(self.key, day)
+        # (a provider without an archive keeps its recordings here: a store day built from them for History mode
+        # does not replace them, so live mode still shows the candles of the unrecorded time)
+        return day in self.archived or (self.api.has_archive and store.is_complete(self.key, day))
 
     # ---------------------------------------------------------------- websocket
     async def stream(self):
@@ -321,7 +323,13 @@ class LiveService:
         while True:
             sent = self.api.now()
             pong = await ws.ping()
-            await asyncio.wait_for(pong, 10)
+            try:
+                await asyncio.wait_for(pong, 10)
+            except asyncio.TimeoutError:
+                # stalled: nothing comes back. End the run here (what is known stays known) and reconnect
+                self.notice = f"{self.api.name} stopped answering; reconnecting"
+                await ws.close()
+                return
             self.alive_at = sent
             await asyncio.sleep(2)
 

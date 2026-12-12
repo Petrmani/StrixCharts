@@ -46,8 +46,13 @@ await b.ev("document.querySelector('.sym-search').dispatchEvent(new KeyboardEven
 v = await view();
 check(v.sel === "hyperliquid:xyz:XYZ100" && (await q("document.getElementById('sym-pop').classList.contains('hidden')")), `Enter picks ${v.sel} and closes the picker`);
 check(v.note === null && /proxy/.test(v.btn), `history: the chart still shows BTCUSDT (no note) until Load; button "${v.btn}"`);
+// History of a past day without an archive = what was recorded: the status says how much, or that nothing was
 await b.ev("document.getElementById('load').click();return 1");
-check(await waitFor("!!window.orderflow.replay?.status && document.getElementById('overlay').classList.contains('hidden')"), "Load on a market without an archive opens it live");
+await waitFor("/recorded|Nothing was recorded/.test(document.getElementById('status').textContent)", 60000);
+const hist = await q("document.getElementById('status').textContent");
+check(/recorded .* h of \d+ h|Nothing was recorded/.test(hist), `History of a past day of a market without an archive: "${hist.slice(0, 110)}"`);
+await b.ev("document.querySelector('[data-mode=live]').click();return 1");
+check(await waitFor("!!window.orderflow.replay?.status && document.getElementById('overlay').classList.contains('hidden')"), "Live opens it");
 await sleep(1500);
 v = await view();
 check(/Hyperliquid · XYZ/.test(v.legend), `chart legend badge: "${v.legend.slice(0, 60)}"`);
