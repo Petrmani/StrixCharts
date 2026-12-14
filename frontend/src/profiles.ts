@@ -22,9 +22,13 @@ import type { BitmapCoordinatesRenderingScope, CanvasRenderingTarget2D } from "f
 import { getProfiles, type AfterRange, type ProfileData } from "./api";
 import { historyEnd, mergeProfiles, type Engine } from "./engine";
 import { ui } from "./ui";
+import { weekday, zoneTime } from "./time";
+import { PROFILE_LOOK, darker, rgba, type LineDash, type ProfileLook } from "./looks";
 
 export type ProfileType = "vol" | "ba" | "delta" | "dv";
-export type Period = "day" | "vis";
+export type Period = "day" | "vis" | "rth" | "on";
+/** The main session of a market (e.g. New York 09:30-16:00): minutes after midnight in `zone`. */
+export interface Session { start: number; end: number; zone: string }
 
 export interface ProfileSettings {
   type: ProfileType;
@@ -33,11 +37,12 @@ export interface ProfileSettings {
   row: "auto" | number;
   naked: boolean;              // extend untested POCs to the right
   custom: [number, number][];  // custom ranges, UTC seconds [from, to)
+  session: Session;            // RTH = this session on weekdays, overnight = from one RTH close to the next open
 }
 
 export interface ProfileContext { symbol: string; start: string; end: string; tfSeconds: number; tick: number; precision: number }
 
-interface Wanted { kind: "day" | "vis" | "custom"; from: number; to: number }
+interface Wanted { kind: "day" | "vis" | "custom" | "rth" | "on"; from: number; to: number }
 interface Levels { va: number; poc: number; vah: number; val: number; reach: number; pocRow: number; windowCenter: number; group: number }   // prices; reach = half the POC window
 interface Bins { rowPrice: number; center: number | null; low: number; b: Float64Array; s: Float64Array; maxTot: number; maxDelta: number }
 interface Clip { p0: number; p1: number }
@@ -47,29 +52,36 @@ interface View { w: number; h: number; hr: number; vr: number; pTop: number; D: 
 
 // ------------------------------------------------------------------ look
 const PITCH = 3;            // css px per auto row: a 2 px bar + a 1 px gap
-const WIDTH_SHARE = 0.18;   // longest bar as a share of the period's width
-const MAX_WIDTH = 160;      // ... and never wider than this (css px)
-const VIS_SHARE = 0.13;     // visible-range column as a share of the pane width
+// (the width of the bars is part of the look: see looks.ts)
 const VIS_GAP = 10;         // between the visible range's volume and delta columns
 const DELTA_SHARE = 0.75;   // delta + volume: longest delta bar relative to the longest volume bar
 const MAX_ROWS = 25_000;    // above this, only the rows around the screen are requested
 
-const C = {
-  volIn: "#3f7fe0", volOut: "#2a4670",
-  poc: "#f5b942",
-  // deeper than the candles' teal and coral, so delta never reads as price
-  buyIn: "#4fa32f", buyOut: "#2c5a20",
-  sellIn: "#b81e48", sellOut: "#641a30",
-  pocLine: "rgba(245,185,66,0.5)", vaLine: "rgba(120,165,235,0.5)",
-  nakedLine: "rgba(245,185,66,0.8)", testedLine: "rgba(245,185,66,0.28)",
-};
+/** Colours in use, made from the look (see looks.ts). */
+function colours(l: ProfileLook) {
+  const a = l.lineOpacity;
+  return {
+    volIn: l.va, volOut: l.out, poc: l.poc,
+    buyIn: l.buy, buyOut: darker(l.buy), sellIn: l.sell, sellOut: darker(l.sell),
+    pocLine: rgba(l.pocLine, a), vaLine: rgba(l.vaLine, a),
+    nakedLine: rgba(l.pocLine, Math.min(1, a + 0.3)), testedLine: rgba(l.pocLine, a * 0.56),
+  };
+}
 
 const LADDER: number[] = [];
 for (let e = 0; e < 8; e++) for (const m of [1, 2, 5]) LADDER.push(m * 10 ** e);
 
 export class ProfileLayer {
   enabled = false;
-  settings: ProfileSettings = { type: "vol", periods: ["day", "vis"], va: 70, row: "auto", naked: false, custom: [] };
+  settings: ProfileSettings = {
+    type: "vol", periods: ["day", "vis"], va: 70, row: "auto", naked: false, custom: [],
+    session: { start: 9 * 60 + 30, end: 16 * 60, zone: "America/New_York" },
+  };
+  look: ProfileLook = { ...PROFILE_LOOK };
+  private C = colours(this.look);
+  setLook(l: ProfileLook) { this.look = l; this.C = colours(l); this.redraw(); }
+  private get widthShare() { return this.look.width / 100; }
+  private get maxWidth() { return 160 * (this.look.width / 18); }
   /** Price height of the bars on screen (Auto) or the fixed row size. */
   row = 0;
   onRowChange: (row: number) => void = () => {};
@@ -219,9 +231,42 @@ export class ProfileLayer {
       const a = Date.parse(ctx.start + "T00:00:00Z") / 1000, b = Date.parse(ctx.end + "T00:00:00Z") / 1000;
       for (let d = a; d <= b; d += 86400) out.push({ kind: "day", from: d, to: d + 86400 });
     }
+    const rth = this.settings.periods.includes("rth"), on = this.settings.periods.includes("on");
+    if (rth || on) out.push(...this.sessions(rth, on));
     for (const [a, b] of this.settings.custom) out.push({ kind: "custom", from: a, to: b });
     const now = this.live?.now;
     return now === undefined ? out : out.filter((w) => w.from < now); // nothing that has not begun yet
+  }
+
+  private sessionCache = { key: "", out: [] as Wanted[] };
+
+  /** RTH of every weekday in the loaded range and the overnight sessions between them (in the session's own zone, so
+   *  daylight saving is followed). Only what begins inside the loaded range. */
+  private sessions(rth: boolean, on: boolean): Wanted[] {
+    const ctx = this.ctx!, S = this.settings.session;
+    const a = Date.parse(ctx.start + "T00:00:00Z") / 1000, b = Date.parse(ctx.end + "T00:00:00Z") / 1000;
+    const key = `${a}|${b}|${S.start}|${S.end}|${S.zone}|${rth}|${on}|${this.live ? 1 : 0}`;
+    if (this.sessionCache.key === key) return this.sessionCache.out;
+    const opens: [number, number][] = [];
+    for (let d = a - 3 * 86400; d <= b + 4 * 86400; d += 86400) {
+      const wd = weekday(d);
+      if (wd === 0 || wd === 6) continue; // no regular session at the weekend
+      const t0 = zoneTime(S.zone, d, S.start);
+      const t1 = S.end > S.start ? zoneTime(S.zone, d, S.end) : zoneTime(S.zone, d + 86400, S.end);
+      opens.push([t0, t1]);
+    }
+    const end = this.live ? Infinity : b + 86400; // history: nothing past the loaded range
+    const out: Wanted[] = [];
+    for (let i = 0; i < opens.length; i++) {
+      const [t0, t1] = opens[i];
+      if (on && i > 0) {
+        const f = opens[i - 1][1];
+        if (f >= a && f < end) out.push({ kind: "on", from: f, to: Math.min(t0, end) });
+      }
+      if (rth && t0 >= a && t0 < end) out.push({ kind: "rth", from: t0, to: Math.min(t1, end) });
+    }
+    this.sessionCache = { key, out };
+    return out;
   }
 
   private onScreen(w: Wanted): { x0: number; x1: number } | null {
@@ -463,15 +508,16 @@ export class ProfileLayer {
 
   private y(price: number) { return (this.view!.pTop - price) * this.view!.D; }
 
-  private hline(ctx: CanvasRenderingContext2D, price: number, x0: number, x1: number, color: string, dotted: boolean) {
+  private hline(ctx: CanvasRenderingContext2D, price: number, x0: number, x1: number, color: string, dash: LineDash, width = 1) {
+    if (dash === "none") return;
     const v = this.view!;
-    const y = Math.round(this.y(price));
+    const lw = Math.max(1, Math.floor(v.vr * width));
+    const y = Math.round(this.y(price)) - Math.floor((lw - Math.max(1, Math.floor(v.vr))) / 2);
     const a = Math.round(Math.max(0, x0 * v.hr)), b = Math.round(Math.min(v.w, x1 * v.hr));
-    if (b <= a || y < 0 || y > v.h) return;
-    const lw = Math.max(1, Math.floor(v.vr));
+    if (b <= a || y < -lw || y > v.h) return;
     ctx.fillStyle = color;
-    if (!dotted) { ctx.fillRect(a, y, b - a, lw); return; }
-    const on = Math.max(1, Math.round(2 * v.hr)), step = on * 2;
+    if (dash === "solid") { ctx.fillRect(a, y, b - a, lw); return; }
+    const on = Math.max(1, Math.round((dash === "dotted" ? 2 : 6) * v.hr)), step = dash === "dotted" ? on * 2 : Math.round(on * 1.67);
     const phase = Math.round(x0 * v.hr); // anchored to the period, so the dots do not crawl while panning
     for (let x = phase + Math.max(0, Math.floor((a - phase) / step)) * step; x < b; x += step) {
       const l = Math.max(a, x);
@@ -510,9 +556,10 @@ export class ProfileLayer {
     if (!g || !l) return;
     const open = this.live !== null && w.to > this.live.now; // still developing: lines end at the replay moment
     if (open) g.x1 = Math.min(g.x1, this.xOfTime(this.live!.now) ?? g.x1);
-    this.hline(ctx, l.vah, g.x0, g.x1, C.vaLine, true);
-    this.hline(ctx, l.val, g.x0, g.x1, C.vaLine, true);
-    this.hline(ctx, l.poc, g.x0, g.x1, C.pocLine, false);
+    const L = this.look, C = this.C;
+    this.hline(ctx, l.vah, g.x0, g.x1, C.vaLine, L.vaDash, L.vaWidth);
+    this.hline(ctx, l.val, g.x0, g.x1, C.vaLine, L.vaDash, L.vaWidth);
+    this.hline(ctx, l.poc, g.x0, g.x1, C.pocLine, L.pocDash, L.pocWidth);
     if (g.x1 * this.view!.hr > this.visColumns().left) {
       for (const x of [l.vah, l.val, l.poc]) this.drawnLines.add(Math.round(this.y(x)));
     }
@@ -521,14 +568,14 @@ export class ProfileLayer {
     const wCss = this.view!.w / this.view!.hr;
     const xt = ti < 0 ? wCss : ti >= this.allTimes.length ? (this.xOfTime(this.allTimes[ti - 1]) ?? wCss) + this.chart.timeScale().options().barSpacing / 2
       : (this.xOfTime(this.allTimes[ti]) ?? wCss) + this.chart.timeScale().options().barSpacing / 2;
-    this.hline(ctx, l.poc, g.x1, xt, ti < 0 ? C.nakedLine : C.testedLine, ti >= 0);
+    this.hline(ctx, l.poc, g.x1, xt, ti < 0 ? C.nakedLine : C.testedLine, ti >= 0 ? "dotted" : L.pocDash === "none" ? "solid" : L.pocDash, L.pocWidth);
   }
 
   private drawPeriodBars(ctx: CanvasRenderingContext2D, w: Wanted) {
     const g = this.onScreen(w);
     if (!g) return;
     const v = this.view!;
-    const len = Math.min(MAX_WIDTH, (g.x1 - g.x0) * WIDTH_SHARE);
+    const len = Math.min(this.maxWidth, (g.x1 - g.x0) * this.widthShare);
     if (g.x0 + len < 0 || g.x0 - len > v.w / v.hr) return;
     const p = this.best(w), l = this.levels(w);
     if (!p || !l) return;
@@ -538,7 +585,7 @@ export class ProfileLayer {
 
   private visColumns() {
     const v = this.view!;
-    const len = Math.round(Math.min(MAX_WIDTH, (v.w / v.hr) * VIS_SHARE) * v.hr);
+    const len = Math.round(Math.min(this.maxWidth, (v.w / v.hr) * (this.look.visWidth / 100)) * v.hr);
     const dSpine = v.w - len - Math.round(VIS_GAP * v.hr);
     return { len, dSpine, left: this.settings.type === "dv" ? dSpine - len : v.w - len };
   }
@@ -553,15 +600,16 @@ export class ProfileLayer {
     const v = this.view!, c = this.visColumns();
     const x0 = c.left / v.hr, x1 = v.w / v.hr;
     const fresh = (price: number) => ![-1, 0, 1].some((d) => this.drawnLines.has(Math.round(this.y(price)) + d));
-    if (fresh(l.vah)) this.hline(ctx, l.vah, x0, x1, C.vaLine, true);
-    if (fresh(l.val)) this.hline(ctx, l.val, x0, x1, C.vaLine, true);
-    if (fresh(l.poc)) this.hline(ctx, l.poc, x0, x1, C.pocLine, false);
+    const L = this.look, C = this.C;
+    if (fresh(l.vah)) this.hline(ctx, l.vah, x0, x1, C.vaLine, L.vaDash, L.vaWidth);
+    if (fresh(l.val)) this.hline(ctx, l.val, x0, x1, C.vaLine, L.vaDash, L.vaWidth);
+    if (fresh(l.poc)) this.hline(ctx, l.poc, x0, x1, C.pocLine, L.pocDash, L.pocWidth);
     this.drawBars(ctx, p, l, w, { spine: v.w, dir: -1, len: c.len, dSpine: c.dSpine, dDir: -1 });
   }
 
   private drawBars(ctx: CanvasRenderingContext2D, p: ProfileData, l: Levels, w: Wanted,
                    g: { spine: number; dir: 1 | -1; len: number; dSpine: number; dDir: 1 | -1 }) {
-    const v = this.view!, type = this.settings.type;
+    const v = this.view!, type = this.settings.type, C = this.C;
     const { bins, exact } = this.bins(p, v.D, l.poc);
     const n = bins.b.length;
     if (n === 0) return;
@@ -653,7 +701,7 @@ export class ProfileLayer {
       const y = Math.round(this.y(l.poc)), hh = Math.round(7 * v.vr * ui.ts);
       const label = `nPOC ${l.poc.toFixed(this.ctx!.precision)}`;
       const tw = Math.ceil(ctx.measureText(label).width);
-      const x = Math.max(right - tw, Math.round((g.x0 + Math.min(MAX_WIDTH, (g.x1 - g.x0) * WIDTH_SHARE) + 6) * v.hr));
+      const x = Math.max(right - tw, Math.round((g.x0 + Math.min(this.maxWidth, (g.x1 - g.x0) * this.widthShare) + 6) * v.hr));
       if (x + tw > v.w || y < hh * 2 || y > v.h || used.some((u) => Math.abs(u - y) < hh * 2)) continue;
       used.push(y);
       // just above its line, with a thin dark outline instead of a box that would hide candles
@@ -661,7 +709,7 @@ export class ProfileLayer {
       ctx.lineJoin = "round";
       ctx.strokeStyle = "rgba(11,14,19,0.9)";
       ctx.strokeText(label, x, y - hh);
-      ctx.fillStyle = C.poc;
+      ctx.fillStyle = this.C.poc;
       ctx.fillText(label, x, y - hh);
     }
     ctx.restore();

@@ -27,7 +27,9 @@ export interface ViewState {
   vwb: number[];        // enabled standard deviation bands
   pf: boolean;          // profiles on/off
   pt: "vol" | "ba" | "delta" | "dv";
-  pp: string[];         // periods: day, vis
+  pp: string[];         // periods: day, vis, rth, on
+  ps: [number, number]; // RTH start / end, minutes after midnight in pz
+  pz: string;           // time zone of the RTH times (IANA name)
   pva: number;          // value area %
   prow: string;         // "auto" or a row size
   pnp: boolean;         // extend untested POCs
@@ -88,7 +90,13 @@ export function readUrl(): Partial<ViewState> {
   if (p.has("pf")) out.pf = p.get("pf") === "1";
   const pt = p.get("pt");
   if (pt === "vol" || pt === "ba" || pt === "delta" || pt === "dv") out.pt = pt;
-  if (p.has("pp")) out.pp = (p.get("pp") ?? "").split(".").filter((x) => x === "day" || x === "vis");
+  if (p.has("pp")) out.pp = (p.get("pp") ?? "").split(".").filter((x) => x === "day" || x === "vis" || x === "rth" || x === "on");
+  if (p.has("ps")) {
+    const v = (p.get("ps") ?? "").split("-").map(Number);
+    if (v.length === 2 && v.every((x) => Number.isInteger(x) && x >= 0 && x < 1440) && v[0] !== v[1]) out.ps = [v[0], v[1]];
+  }
+  const pz = p.get("pz");
+  if (pz) { try { new Intl.DateTimeFormat("en-GB", { timeZone: pz }); out.pz = pz; } catch { /* unknown zone */ } }
   const pva = num("pva");
   if (pva !== undefined && pva >= 30 && pva <= 99) out.pva = pva;
   const prow = p.get("prow");
@@ -131,7 +139,7 @@ export function writeUrl(s: ViewState): void {
     btxt: s.btxt ? "1" : "0",
     vw: s.vw ? "1" : "0", vwm: s.vwm, vwn: String(s.vwn), vwu: s.vwu, vwb: s.vwb.join(""),
     pf: s.pf ? "1" : "0", pt: s.pt, pp: s.pp.join("."), pva: String(s.pva), prow: s.prow, pnp: s.pnp ? "1" : "0",
-    pc: s.pc.map(([a, b]) => `${a}-${b}`).join("."),
+    pc: s.pc.map(([a, b]) => `${a}-${b}`).join("."), ps: `${s.ps[0]}-${s.ps[1]}`, pz: s.pz,
     dom: s.dom ? "1" : "0", dw: String(s.dw),
     mao: s.mao ? "1" : "0", ma: masToUrl(s.ma ?? []),
     hm: s.hm ? "1" : "0", hlc: String(s.hlc), htc: String(s.htc),

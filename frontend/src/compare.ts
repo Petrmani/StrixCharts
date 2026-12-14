@@ -8,9 +8,10 @@
  * an exchange does not give is "n/a" with the reason, never zero. Timeframe, scrolling, zoom and the crosshair move
  * all three charts together.
  */
+import { tickMark } from "./time";
 import {
   CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, createChart,
-  type IChartApi, type ISeriesApi, type MouseEventParams, type SeriesType, type Time, type UTCTimestamp,
+  type IChartApi, type ISeriesApi, type MouseEventParams, type SeriesType, type TickMarkType, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import type { Meta, SymbolInfo } from "./api";
 import { SymbolPicker, badgeHtml } from "./picker";
@@ -53,7 +54,7 @@ function chartOptions(fmtTime: (t: number) => string) {
     grid: { vertLines: { color: COL.grid }, horzLines: { color: COL.grid } },
     crosshair: { mode: CrosshairMode.Normal, vertLine: { color: "#3a4554", labelBackgroundColor: "#263042" }, horzLine: { color: "#3a4554", labelBackgroundColor: "#263042" } },
     rightPriceScale: { borderColor: COL.border, minimumWidth: 72 },
-    timeScale: { borderColor: COL.border, timeVisible: true, secondsVisible: false, rightOffset: 4 },
+    timeScale: { borderColor: COL.border, timeVisible: true, secondsVisible: false, rightOffset: 4, tickMarkFormatter: (t: Time, type: TickMarkType) => tickMark(t, type) },
     localization: { timeFormatter: (t: Time) => fmtTime(t as number) },
   };
 }

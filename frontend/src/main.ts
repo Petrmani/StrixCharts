@@ -1,6 +1,6 @@
 import "./style.css";
 import {
-  CandlestickSeries, ColorType, CrosshairMode, createChart,
+  CandlestickSeries, ColorType, CrosshairMode, createChart, type TickMarkType,
   type CandlestickData, type ISeriesApi, type Logical, type MouseEventParams, type SeriesType, type Time, type UTCTimestamp,
   type AutoscaleInfo,
 } from "lightweight-charts";
@@ -26,6 +26,10 @@ import { Ladder, groupings } from "./ladder";
 import { DEFAULT_MAS, MaLayer, type MaSpec } from "./ma";
 import { Drawings, type Tool } from "./drawings";
 import { Heatmap } from "./heatmap";
+import { PROFILE_LOOK, VWAP_LOOK, loadProfileLook, loadVwapLook, saveProfileLook, saveVwapLook, type LineDash } from "./looks";
+import { MONTHS, TIME_ZONES, fmtClock, fmtStamp, loadTimeZone, onTimeZoneChange, parseStamp, setTimeZone, tickMark, tz, tzLabel } from "./time";
+
+setTimeZone(loadTimeZone()); // (before the chart is made: its axis shows times in this zone)
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const els = {
@@ -66,6 +70,9 @@ const els = {
   pfVa: $<HTMLInputElement>("pf-va"),
   pfRow: $<HTMLSelectElement>("pf-row"),
   pfNaked: $<HTMLInputElement>("pf-naked"),
+  pfSessStart: $<HTMLInputElement>("pf-sess-start"),
+  pfSessEnd: $<HTMLInputElement>("pf-sess-end"),
+  pfZone: $<HTMLSelectElement>("pf-zone"),
   fpRow: $<HTMLSelectElement>("fp-row"),
   fpImb: $<HTMLSelectElement>("fp-imb"),
   rpToggle: $<HTMLButtonElement>("rp-toggle"),
@@ -95,6 +102,8 @@ const els = {
   rpLive: $<HTMLButtonElement>("rp-live"),
   autoScale: $<HTMLButtonElement>("auto-scale"),
   textSize: $<HTMLSelectElement>("text-size"),
+  timeZone: $<HTMLSelectElement>("time-zone"),
+  tzFoot: $<HTMLButtonElement>("tz-foot"),
   domToggle: $<HTMLButtonElement>("dom-toggle"),
   hmToggle: $<HTMLButtonElement>("hm-toggle"),
   hmLc: $<HTMLInputElement>("hm-lc"),
@@ -127,34 +136,11 @@ const COLORS = { up: "#26a69a", down: "#ef5350", grid: "#161b22", text: "#8b949e
 const DEFAULT_PANES: PaneId[] = [];
 
 // ------------------------------------------------------------------ chart
-// ------------------------------------------------------------------ dates in one format: 10 Oct 2025 (UTC)
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-/** "2025-10-10" -> "10 Oct 2025" */
+// ------------------------------------------------------------------ dates in one format: 10 Oct 2025
+/** "2025-10-10" -> "10 Oct 2025" (a UTC day) */
 function fmtDay(iso: string) {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
   return m ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : iso;
-}
-/** UTC seconds -> "10 Oct 2025 21:00:00" (or without seconds) */
-function fmtStamp(t: number, seconds = true) {
-  const d = new Date(t * 1000).toISOString();
-  return `${fmtDay(d.slice(0, 10))} ${d.slice(11, seconds ? 19 : 16)}`;
-}
-/** "10 Oct 2025 21:00:00", "10 Oct 2025 21:00", "2025-10-10 21:00:00" or "2025-10-10T21:00:00" (UTC) -> seconds */
-function parseStamp(text: string): number | null {
-  const v = text.trim();
-  let m = /^(\d{1,2})\s+([A-Za-z]{3})[a-z]*\.?\s+(\d{4})(?:[ ,T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(v);
-  if (m) {
-    const mo = MONTHS.findIndex((x) => x.toLowerCase() === m![2].toLowerCase());
-    if (mo < 0) return null;
-    const t = Date.UTC(Number(m[3]), mo, Number(m[1]), Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0));
-    return Number.isFinite(t) ? t / 1000 : null;
-  }
-  m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(v);
-  if (m) {
-    const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0));
-    return Number.isFinite(t) ? t / 1000 : null;
-  }
-  return null;
 }
 /** The From / To buttons show their (hidden) date fields in the app's format. */
 function syncDateButtons() {
@@ -182,7 +168,7 @@ const chart = createChart($("chart"), {
     horzLine: { color: "#3a4554", labelBackgroundColor: "#263042" },
   },
   rightPriceScale: { borderColor: COLORS.border, scaleMargins: { top: 0.04, bottom: 0.06 }, minimumWidth: 72 },
-  timeScale: { borderColor: COLORS.border, timeVisible: true, secondsVisible: false, rightOffset: 6 },
+  timeScale: { borderColor: COLORS.border, timeVisible: true, secondsVisible: false, rightOffset: 6, tickMarkFormatter: (t: Time, type: TickMarkType) => tickMark(t, type) },
   localization: { timeFormatter: (t: Time) => fmtStamp(t as number, false) },
 });
 
@@ -382,6 +368,11 @@ function syncControls() {
   els.pfUndo.disabled = els.pfClear.disabled = state.pc.length === 0;
   if (document.activeElement !== els.pfVa) els.pfVa.value = String(state.pva);
   els.pfNaked.checked = state.pnp;
+  const hhmmOf = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  if (document.activeElement !== els.pfSessStart) els.pfSessStart.value = hhmmOf(state.ps[0]);
+  if (document.activeElement !== els.pfSessEnd) els.pfSessEnd.value = hhmmOf(state.ps[1]);
+  if (![...els.pfZone.options].some((o) => o.value === state.pz)) els.pfZone.add(new Option(state.pz, state.pz));
+  els.pfZone.value = state.pz;
   els.fpImb.value = String(state.imb);
   for (const b of els.tfs.querySelectorAll<HTMLButtonElement>("button")) {
     b.classList.toggle("active", b.dataset.tf === state.tf);
@@ -493,11 +484,92 @@ async function loadOverlays() {
   }
 }
 
+// ------------------------------------------------------------------ look of profiles and VWAP
+type LookField<T> =
+  | { kind: "color"; key: keyof T; label: string }
+  | { kind: "line"; color: keyof T; width: keyof T; dash: keyof T; label: string }
+  | { kind: "range"; key: keyof T; label: string; min: number; max: number; step: number; unit: string; scale?: number };
+
+/** Builds the "Style" rows of a popover; every change is applied and saved at once. */
+function buildLook<T extends object>(host: HTMLElement, fields: LookField<T>[], get: () => T, set: (l: T) => void, defaults: T) {
+  const draw = () => {
+    host.innerHTML = "";
+    const l = get() as Record<string, unknown>;
+    const change = (k: keyof T, v: unknown) => set({ ...get(), [k]: v });
+    const colorIn = (k: keyof T) => {
+      const i = document.createElement("input");
+      i.type = "color"; i.value = String(l[k as string]);
+      i.oninput = () => change(k, i.value);
+      return i;
+    };
+    for (const f of fields) {
+      const row = document.createElement("div");
+      row.className = "look-row";
+      const name = document.createElement("span");
+      name.textContent = f.label;
+      const pair = document.createElement("span");
+      pair.className = "pair";
+      if (f.kind === "color") pair.append(colorIn(f.key));
+      else if (f.kind === "line") {
+        const w = document.createElement("select");
+        for (const n of [1, 2, 3, 4]) w.add(new Option(`${n} px`, String(n)));
+        w.value = String(l[f.width as string]);
+        w.onchange = () => change(f.width, Number(w.value));
+        const d = document.createElement("select");
+        for (const [v, t] of [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["none", "Hidden"]] as [LineDash, string][]) d.add(new Option(t, v));
+        d.value = String(l[f.dash as string]);
+        d.onchange = () => change(f.dash, d.value);
+        pair.append(colorIn(f.color), w, d);
+      } else {
+        const sc = f.scale ?? 1;
+        const r = document.createElement("input");
+        r.type = "range"; r.min = String(f.min); r.max = String(f.max); r.step = String(f.step);
+        r.value = String(Math.round(Number(l[f.key as string]) * sc));
+        const out = document.createElement("span");
+        out.className = "muted";
+        out.textContent = `${r.value}${f.unit}`;
+        r.oninput = () => { out.textContent = `${r.value}${f.unit}`; change(f.key, Number(r.value) / sc); };
+        pair.append(r, out);
+      }
+      row.append(name, pair);
+      host.append(row);
+    }
+    const reset = document.createElement("button");
+    reset.className = "btn small";
+    reset.textContent = "Reset to default";
+    reset.onclick = () => { set({ ...defaults }); draw(); };
+    host.append(reset);
+  };
+  draw();
+}
+
+function initLooks() {
+  profiles.setLook(loadProfileLook());
+  vwapLayer.setLook(loadVwapLook());
+  buildLook($("pf-look"), [
+    { kind: "color", key: "va", label: "Value area bars" },
+    { kind: "color", key: "out", label: "Bars outside VA" },
+    { kind: "color", key: "poc", label: "POC bar" },
+    { kind: "color", key: "buy", label: "Buy / + delta" },
+    { kind: "color", key: "sell", label: "Sell / - delta" },
+    { kind: "line", color: "pocLine", width: "pocWidth", dash: "pocDash", label: "POC line" },
+    { kind: "line", color: "vaLine", width: "vaWidth", dash: "vaDash", label: "VAH / VAL lines" },
+    { kind: "range", key: "lineOpacity", label: "Line opacity", min: 10, max: 100, step: 5, unit: "%", scale: 100 },
+    { kind: "range", key: "width", label: "Profile width", min: 5, max: 60, step: 1, unit: "%" },
+    { kind: "range", key: "visWidth", label: "Visible range width", min: 5, max: 40, step: 1, unit: "%" },
+  ], () => profiles.look, (l) => { profiles.setLook(l); saveProfileLook(l); }, PROFILE_LOOK);
+  buildLook($("vw-look"), [
+    { kind: "line", color: "color", width: "width", dash: "dash", label: "VWAP line" },
+    { kind: "line", color: "band", width: "bandWidth", dash: "bandDash", label: "σ bands" },
+  ], () => vwapLayer.look, (l) => { vwapLayer.setLook(l); saveVwapLook(l); }, VWAP_LOOK);
+}
+
 // ------------------------------------------------------------------ profiles
 function applyProfileSettings() {
   profiles.update({
     type: state.pt, periods: state.pp as Period[], row: state.prow === "auto" ? "auto" : Number(state.prow),
     naked: state.pnp, custom: state.pc, va: state.pva,
+    session: { start: state.ps[0], end: state.ps[1], zone: state.pz },
   });
   profiles.setEnabled(state.pf);
 }
@@ -827,14 +899,14 @@ function showLiveStatus(s: LiveStatus) {
 
 const fmtSpeed = (x: number) => `${x >= 10 ? Math.round(x) : x.toFixed(1)}× real time`;
 const fmtSoon = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : fmtDur(s));
-const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+const hhmm = (ms: number) => fmtClock(ms / 1000);
 
 /** The filling panel (hover or click the fill line): what is being fetched, how far, how fast, the last hour. */
 function fillDetails(s: LiveStatus) {
   const f = s.fill, rows: [string, string][] = [];
   const dur = (ms: number) => fmtDur(ms / 1000);
   if (f.left > 0) {
-    if (f.task) rows.push(["Fetching now", `${hhmm(f.task[0])}–${hhmm(f.task[1])} UTC · ${Math.round((f.piece ?? 0) * 100)}%`]);
+    if (f.task) rows.push(["Fetching now", `${hhmm(f.task[0])}–${hhmm(f.task[1])} ${tzLabel()} · ${Math.round((f.piece ?? 0) * 100)}%`]);
     rows.push(["Done", `${dur(f.done ?? 0)} of ${dur(f.total)} (${Math.round(((f.done ?? 0) / Math.max(1, f.total)) * 100)}%)`]);
     rows.push(["Speed", f.speed > 0 ? `${fmtSpeed(f.speed)} (1 hour of trading in ${fmtSoon(3600 / f.speed)})` : "measuring..."]);
     rows.push(["Time left", f.eta ? `about ${fmtSoon(f.eta)}` : "measuring..."]);
@@ -853,7 +925,7 @@ function tickLive() {
   const r = replay;
   if (!isLive(r) || !candles || !candles.t.length) return;
   const now = r.binanceNow();
-  els.lvClock.textContent = new Date(now).toISOString().slice(11, 19);
+  els.lvClock.textContent = fmtClock(now / 1000, true);
   const today = new Date(now).toISOString().slice(0, 10);
   if (today > state.end && r.now * 1000 >= Date.parse(today)) { state.end = today; els.end.value = today; syncDateButtons(); } // past midnight
   const n = candles.t.length, close = (candles.t[n - 1] + candlesTf) * 1000, left = Math.max(0, close - now);
@@ -983,11 +1055,36 @@ function syncHeatmapButton(live: boolean) {
 function heatmapInfo() {
   const s = heatmap.stats();
   $("hm-info").textContent = s.since === null ? "Not running (press Live)."
-    : `Since ${new Date(s.since * 1000).toISOString().slice(11, 16)} UTC, one column per ${s.period} s, ${(s.bytes / 1048576).toFixed(1)} MB.`;
+    : `Since ${fmtClock(s.since)} ${tzLabel()}, one column per ${s.period} s, ${(s.bytes / 1048576).toFixed(1)} MB.`;
 }
 
 // ------------------------------------------------------------------ text size
 /** All text together: the page (CSS), the chart's axes and the text drawn on the chart. */
+/** Everything that shows a time follows the chosen zone; the zone is always named where times are shown. */
+function applyTimeZone() {
+  const label = tzLabel();
+  els.tzFoot.textContent = `Times: ${label}`;
+  els.tzFoot.title = tz.zone === "UTC" ? "Times are shown in UTC. Click to change the time zone"
+    : `Times are shown in ${tz.zone} (${label}). Whole days still begin at 00:00 UTC. Click to change`;
+  const rpLabel = document.querySelector("#rp-start-label");
+  if (rpLabel) rpLabel.textContent = `Start (${label})`;
+  els.rpStart.parentElement!.title = `Replay start, ${label}: for example 10 Oct 2025 21:00:00`;
+  const r = replay;
+  if (r && document.activeElement !== els.rpStart) els.rpStart.value = fmtStamp(r.start);
+  chart.applyOptions({ timeScale: { tickMarkFormatter: (t: Time, type: TickMarkType) => tickMark(t, type) } }); // (redraws the axis)
+  updateTimeHints();
+}
+
+/** Tooltips that name a moment of the UTC day also say what time that is in the chosen zone. */
+function updateTimeHints() {
+  const now = Date.now() / 1000, mid = Math.floor(now / 86400) * 86400;
+  const local = tz.zone === "UTC" ? "" : ` (${fmtClock(mid)} ${tzLabel(mid)})`;
+  const set = (sel: string, text: string) => { const e = document.querySelector<HTMLElement>(sel); if (e) e.title = text; };
+  set('#vw-mode [data-v="session"]', `Resets every day at 00:00 UTC${local}`);
+  set('#pf-periods label:has([data-period="day"])', `One profile per UTC day: 00:00 to 24:00 UTC${local}`);
+  set('#cvd-mode [data-v="day"]', `Back to zero at 00:00 UTC every day${local}`);
+}
+
 function applyTextSize(size: TextSize) {
   setTextSize(size);
   chart.applyOptions({
@@ -1455,7 +1552,7 @@ function setPicking(on: boolean) {
 function syncClock() {
   const r = replay;
   if (!r || isLive(r)) { els.rpClock.innerHTML = ""; return; }
-  els.rpClock.innerHTML = `${fmtStamp(r.now)}<small>UTC · ${r.ended ? "end of data" : r.playing ? `${r.speed}x` : "paused"}</small>`;
+  els.rpClock.innerHTML = `${fmtStamp(r.now)}<small>${tzLabel(r.now)} · ${r.ended ? "end of data" : r.playing ? `${r.speed}x` : "paused"}</small>`;
 }
 
 // ------------------------------------------------------------------ History | Replay | Live
@@ -1664,11 +1761,30 @@ function redrawMa() {
   updateLegend(lastCrosshair);
 }
 
+let vwapNoteShown = false;
+/** The VWAP settings say why the bands are missing, while they are. */
+function syncVwapNote(missing: boolean) {
+  if (missing === vwapNoteShown) return;
+  vwapNoteShown = missing;
+  els.vwInfo.classList.toggle("warn", missing);
+  if (missing) els.vwInfo.textContent = "Bands are hidden for now: part of this VWAP's time has 1-minute candles only (the striped area), without single trades, so the spread is not known. They appear once the trades are filled in. Hyperliquid gives no past trades: there the bands start with the next session that was recorded from its start.";
+  else if (els.vwInfo.textContent?.startsWith("Bands are hidden")) els.vwInfo.textContent = "";
+}
+
 function vwapText(time: number): string {
   if (!state.vw) return "";
   const v = vwapLayer.valuesAt(time);
+  syncVwapNote(!!v && v.sd === null && state.vwb.length > 0);
   if (!v) return "";
   const p = meta.symbols[state.symbol].precision;
+  if (v.sd === null) {
+    // the spread of prices is only known from single trades: over 1-minute candles (the striped area) it is not
+    const why = state.vwm === "session"
+      ? "Part of this session (since 00:00 UTC) has 1-minute candles only, without single trades, so the spread and the bands are not known. They appear once the trades are filled in (on Binance, when the fill reaches 00:00 UTC; Hyperliquid gives no past trades, so only from the next session on if recording runs)."
+      : "Part of this rolling window has 1-minute candles only, without single trades, so the spread and the bands are not known until the trades are filled in.";
+    const bands = state.vwb.length ? ` <span class="na" title="${why}">σ bands: wait for trades</span>` : "";
+    return `<span class="vw">${vwapLayer.label()} <b class="vw">${v.vwap.toFixed(p)}</b>${bands}</span>`;
+  }
   return `<span class="vw">${vwapLayer.label()} <b class="vw">${v.vwap.toFixed(p)}</b> σ ${v.sd.toFixed(p)}</span>`;
 }
 
@@ -1679,7 +1795,7 @@ function bubbleText(param: MouseEventParams | null): string {
   const d = bubbles.data;
   const p = meta.symbols[state.symbol].precision;
   const side = d.sell[i] ? "sell" : "buy";
-  const when = new Date(d.t[i]).toISOString().slice(11, 23);
+  const when = `${fmtClock(d.t[i] / 1000, true)}.${String(d.t[i] % 1000).padStart(3, "0")}`;
   const fills = d.n[i] <= 1 ? "one fill"
     : `${d.n[i]} fills, ${d.pmin[i].toFixed(p)}–${d.pmax[i].toFixed(p)}`;
   return `<span class="bub-${side}">Big ${side} <b class="bub-${side}">${fmtSize(d.q[i])} ${baseAsset()}</b>` +
@@ -1816,6 +1932,8 @@ async function init() {
     prow: fromUrl.prow ?? "auto",
     pnp: fromUrl.pnp ?? false,
     pc: fromUrl.pc ?? [],
+    ps: fromUrl.ps ?? [9 * 60 + 30, 16 * 60],
+    pz: fromUrl.pz ?? "America/New_York",
     rs: fromUrl.rs ?? 50,
     live: fromUrl.live ?? false,
     ld: fromUrl.ld ?? 1,
@@ -1964,7 +2082,7 @@ async function init() {
   for (const cb of els.pfPeriods.querySelectorAll<HTMLInputElement>("input[data-period]")) {
     cb.onchange = () => {
       const k = cb.dataset.period!;
-      state.pp = ["day", "vis"].filter((x) => (x === k ? cb.checked : state.pp.includes(x)));
+      state.pp = ["day", "rth", "on", "vis"].filter((x) => (x === k ? cb.checked : state.pp.includes(x)));
       pfChanged();
     };
   }
@@ -1974,6 +2092,16 @@ async function init() {
   };
   els.pfRow.onchange = () => { state.prow = els.pfRow.value; pfChanged(); updateProfileRowLabel(); };
   els.pfNaked.onchange = () => { state.pnp = els.pfNaked.checked; pfChanged(); };
+  for (const [k, name] of TIME_ZONES) if (k !== "local") els.pfZone.add(new Option(k === "UTC" ? name : `${name} (${k})`, k));
+  const hm = (v: string) => { const m = /^(\d{1,2}):(\d{2})$/.exec(v); return m && Number(m[1]) < 24 && Number(m[2]) < 60 ? Number(m[1]) * 60 + Number(m[2]) : null; };
+  const sessChanged = () => {
+    const a = hm(els.pfSessStart.value), b = hm(els.pfSessEnd.value);
+    if (a === null || b === null || a === b) { syncControls(); return setStatus("Session times: type them as 09:30 and 16:00 (start and end must differ)", true); }
+    state.ps = [a, b];
+    state.pz = els.pfZone.value;
+    pfChanged();
+  };
+  els.pfSessStart.onchange = els.pfSessEnd.onchange = els.pfZone.onchange = sessChanged;
 
   // ---- live
   els.lvToggle.onclick = () => { els.lvToggle.blur(); if (isLive(replay)) exitReplay(); else startLive(); };
@@ -2003,6 +2131,13 @@ async function init() {
   for (const [k, name] of Object.entries(TEXT_SIZE_NAMES)) els.textSize.add(new Option(name, k));
   els.textSize.value = ui.size;
   els.textSize.onchange = () => { els.textSize.blur(); applyTextSize(els.textSize.value as TextSize); };
+  for (const [k, name] of TIME_ZONES) els.timeZone.add(new Option(k === "UTC" || k === "local" ? name : `${name} (${k})`, k));
+  els.timeZone.value = tz.id;
+  els.timeZone.onchange = () => { els.timeZone.blur(); setTimeZone(els.timeZone.value); };
+  els.tzFoot.onclick = (e) => { e.stopPropagation(); document.querySelector<HTMLButtonElement>('[data-pop="settings-pop"]')?.click(); els.timeZone.focus(); };
+  onTimeZoneChange(applyTimeZone);
+  initLooks();
+  applyTimeZone();
   const panelShown = () => els.lvPanel.classList.toggle("hidden", !(els.lvFillInfo.matches(":hover") || els.lvFillInfo.classList.contains("pinned")));
   els.lvFillInfo.onmouseenter = panelShown;
   els.lvFillInfo.onmouseleave = panelShown;
@@ -2100,7 +2235,7 @@ async function init() {
   };
   els.rpGo.onclick = () => {
     const t = parseStamp(els.rpStart.value);
-    if (t === null) return setStatus("Type the start as 10 Oct 2025 21:00:00 (UTC)", true);
+    if (t === null) return setStatus(`Type the start as 10 Oct 2025 21:00:00 (${tzLabel()})`, true);
     els.rpGo.blur();
     startReplay(t);
   };

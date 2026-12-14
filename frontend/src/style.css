@@ -278,6 +278,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .draw-bar .btn.icon:hover { color: var(--text); }
 .draw-bar .btn.icon.active { color: #58a6ff; background: #0f2440; border-color: #1f4f8a; }
 .draw-bar .draw-sep { height: 1px; background: var(--border); margin: 2px 0; }
+/* (the tool icons are Chart Studio's 28 px icons, shown at 22 px; the scroll keeps them reachable on short charts) */
+.draw-bar { max-height: calc(100% - 44px); overflow-y: auto; scrollbar-width: none; --studio-icon-background: var(--panel-2); }
+.draw-bar .btn.icon[data-tool] svg[viewBox="0 0 28 28"], .draw-bar #draw-clear svg { width: 22px; height: 22px; }
+.draw-bar .btn.icon[data-tool="highlighter"] svg { width: 19px; height: 17px; }
 .draw-bar #draw-undo { padding: 2px 4px; font-size: 10px; }
 .chart-wrap.drawing-tool { cursor: crosshair; }
 .chart-wrap.over-drawing { cursor: move; }
@@ -312,6 +316,13 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .draw-style .ds-label { color: var(--muted); font-size: 12px; margin-left: 2px; }
 .draw-style .ds-bold { width: 28px; height: 26px; padding: 0; font-weight: 700; }
 .draw-style .ds-bold.active { color: #58a6ff; background: #0f2440; border-color: #1f4f8a; }
+.draw-style .ds-toggle, .draw-style [data-fib-open] { height: 26px; padding: 0 8px; font-size: 12px; }
+.draw-style .ds-fib-wrap { position: relative; }
+.draw-style .ds-fib { position: absolute; left: 0; top: 32px; display: grid; grid-template-columns: repeat(3, auto); gap: 4px 14px; padding: 8px 10px;
+  background: rgba(22,27,34,.97); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; color: var(--text); white-space: nowrap; }
+.draw-style .ds-fib.hidden { display: none; }
+.draw-style .ds-fib label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.draw-style .ds-fib label:has(input:disabled) { color: var(--muted); cursor: default; }
 
 /* ---------- the CVD pane's settings caret (inside the pane buttons) ---------- */
 .pane-wrap { position: relative; }
@@ -331,7 +342,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .btn.primary { background: var(--on); border-color: var(--on); color: #15130a; font-weight: 600; }
 #fp-toggle.active, #bub-toggle.active, #vw-toggle.active, #pf-toggle.active, #ma-toggle.active, #dom-toggle.active,
 #hm-toggle.active, #rp-toggle.active, #lv-toggle.active, #rp-pick.active, .auto-scale.active, .dom-centre.active,
-.split > .btn.icon.drawing, .btn.small.drawing, .draw-bar .btn.icon.active, .draw-style .ds-bold.active {
+.split > .btn.icon.drawing, .btn.small.drawing, .draw-bar .btn.icon.active, .draw-style .ds-bold.active, .draw-style .ds-toggle.active, .draw-style [data-fib-open].active {
   background: var(--on-bg); color: var(--on); border-color: var(--on-border);
 }
 .tf-group .btn.active, .seg .btn.active { background: var(--on-bg); color: var(--on); }
@@ -348,6 +359,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .foot-link { color: var(--muted); text-decoration: none; }
 .foot-link:hover { color: var(--on); }
 .foot-link.yt-link { color: #e6c84a; }
+.tz-foot { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--on); }
 .foot-brand { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-weight: 600; }
 .foot-brand img { width: 15px; height: 15px; }
 .foot-brand #version { color: var(--muted); font-weight: 400; }
@@ -441,3 +453,14 @@ input[type="checkbox"] { accent-color: var(--accent); }
 #cmp-rel-legends .cmp-legend { top: -999px; }
 .legend b.na, .cmp-legend b.na { color: #6e7681; font-weight: 400; }
 .na-big { color: #6e7681; font-size: 13px; }
+.legend span.na { color: #d29922; font-weight: 500; }
+.pop-note.warn { color: #d29922; }
+details.look { margin-top: 6px; border-top: 1px solid var(--border, #222a35); padding-top: 6px; }
+details.look summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+details.look[open] summary { color: var(--on); margin-bottom: 4px; }
+.look-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }
+.look-row .pair { display: flex; align-items: center; gap: 4px; }
+.look-row input[type="color"] { width: 28px; height: 20px; padding: 0; border: 1px solid #30363d; background: none; cursor: pointer; }
+.look-row input[type="range"] { width: 110px; }
+.look-row select { font-size: inherit; }
+.sess-time { width: 52px; text-align: center; }
