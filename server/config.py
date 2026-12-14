@@ -12,7 +12,7 @@ OLD_TRADES_DIR = DATA_DIR / "trades"  # m01/m02 format, migrated automatically
 TMP_DIR = DATA_DIR / "tmp"
 WEB_DIR = ROOT / "web"                # built frontend (shipped, no Node needed)
 
-VERSION = "v1.0"
+VERSION = "v1.1"
 
 HOST = "127.0.0.1"
 # Set ORDERFLOW_PORT to run a second copy (e.g. an older version) side by side.
